@@ -1,0 +1,23 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
+experiment_name: prep_ksh_to_blob
+
+# point at your preprocessing code
+code: ./src
+
+command: >
+  python extract_ksh.py
+    --zip ${{inputs.raw_zip}}
+    --out_dir ${{outputs.ksh}}
+
+inputs:
+  raw_zip:
+    type: uri_file
+    path: azureml:totalseg-raw-v201:1
+
+outputs:
+  ksh:
+    type: uri_folder
+    path: azureml://datastores/workspaceblobstore/paths/totalseg/ksh
+
+environment: totalseg-data-prep:latest
+compute: $AZUREML_CPU_CLUSTER

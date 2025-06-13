@@ -1,0 +1,21 @@
+name: bone_env
+channels:
+- pytorch
+- defaults
+dependencies:
+- git
+- python=3.9
+- pip
+- pytorch-cuda=12.4
+- torchvision
+- torchaudio
+- pandas
+- numpy
+- pip:
+  - azure-ai-ml==1.20.0
+  - azureml-mlflow
+  - azure-identity==1.16.0
+  - pillow==9.4.0
+  - git+https://github.com/wasserth/TotalSegmentator.git
+  - simpleITK==2.0.2
+  - nibabel
