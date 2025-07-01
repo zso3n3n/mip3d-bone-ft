@@ -18,4 +18,4 @@ az ml data create \
   --name totalseg-ksh \
   --type uri_folder \
   --description "Knee, shoulder, hip image+mask pairs" \
-  --path azureml://jobs/${JOB_NAME}/outputs/ksh
+  --path azureml://datastores/workspaceblobstore/paths/totalseg-ksh
