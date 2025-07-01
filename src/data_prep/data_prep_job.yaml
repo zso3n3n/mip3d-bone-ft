@@ -1,23 +1,24 @@
 $schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
-experiment_name: prep_ksh_to_blob
+experiment_name: totalseg-to-ksh
 
-# point at your preprocessing code
-code: ./src
+# The code path is relative to this YAML file's location.
+code: .
 
 command: >
-  python extract_ksh.py
-    --zip ${{inputs.raw_zip}}
+  python parallel_extract_ksh.py \
+    --zip ${{inputs.raw_zip}} \
     --out_dir ${{outputs.ksh}}
 
 inputs:
   raw_zip:
     type: uri_file
-    path: azureml:totalseg-raw-v201:1
+    path: azureml:totalsegmentator_v201_raw_url:1
 
 outputs:
   ksh:
     type: uri_folder
-    path: azureml://datastores/workspaceblobstore/paths/totalseg/ksh
+    path: azureml://datastores/workspaceblobstore/paths/totalseg-ksh
 
-environment: totalseg-data-prep:latest
-compute: $AZUREML_CPU_CLUSTER
+# Corrected environment schema to be an object, not a string.
+environment: azureml:totalseg-data-prep-env@latest
+compute: dynamic

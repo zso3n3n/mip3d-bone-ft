@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
 
-set -e
+source .env
+az configure --defaults group=$RESOURCE_GROUP workspace=$WORKSPACE_NAME
 
 ### Create AzureML environment (if not exists)
-# az ml environment create -f envs/data_prep_env.yaml
+az ml environment create -f envs/data_prep_env.yaml
 
-export REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-source "$REPO_ROOT"/.env
+### reference to job name in the job yaml
+# If you change the job name, make sure to update it in the job yaml file as
+export JOB_NAME=ksh-job-$(date +"%Y%m%d%H%M%S")
 
 ## Run AzureML Command Job
-az ml job create -f jobs/data_prep_job.yaml
-az ml job stream --follow
-
-JOB=$(az ml job list --query "[?name=='prep_ksh'].name" -o tsv)
+az ml job create -f src/data_prep/data_prep_job.yaml --name $JOB_NAME --set compute=$AZUREML_CPU_CLUSTER
+az ml job stream --name $JOB_NAME
 
 az ml data create \
   --name totalseg-ksh \
-  --version 1 \
   --type uri_folder \
   --description "Knee, shoulder, hip image+mask pairs" \
-  --path azureml://jobs/${JOB}/outputs/ksh
+  --path azureml://jobs/${JOB_NAME}/outputs/ksh

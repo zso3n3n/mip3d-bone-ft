@@ -1,13 +1,11 @@
-Copyright (c) 2025 Zack Soenen
+Copyright (c) 2025 Zack Soenen (“Licensor”)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, subject to the following conditions:
+Subject to the terms and conditions herein, Licensor hereby grants to any person obtaining a copy of this software (such person, “Licensee”) and associated documentation files (such software and files, the “Software”) a non-exclusive, perpetual, irrevocable, worldwide, no-charge, royalty-free license to download, use, copy, modify, distribute, display, and prepare derivative works of the Software, subject to the following conditions:
 
-The above rights are granted solely for non-commercial purposes including but not limited to personal projects, academic research, educational use, and experimentation.
+(i) Licensee may only exercise the rights granted herein to the Software, and may only exercise its rights to derivative works of the Software, for non-commercial purposes, including but not limited to academic research, education, and personal experimentation.
 
-Commercial use is expressly prohibited without explicit, written permission from the copyright holder.
+(ii) Licensee may not exercise the rights granted herein to the Software, and exercise its rights to derivative works of the Software, for commercial or business use. For clarity, Licensee may not use or exploit the Software or derivative works of the Software in a manner that is intended for or directed toward commercial advantage, monetary compensation, or financial gain of any kind, including internal use in the ordinary course of a business.
 
-Specifically, use of the Software in or for a product, service, software application, SaaS platform, or other offering intended for commercial advantage, monetary compensation, or organizational deployment is not permitted under this license.
+(iii)This license shall be included in all copies of substantial portions of the Software and derivative works of the Software, whether in source or object form.
 
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL LICENSOR, THE AUTHORS, OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
