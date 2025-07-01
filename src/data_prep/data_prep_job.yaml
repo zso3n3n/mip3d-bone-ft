@@ -17,7 +17,7 @@ inputs:
 outputs:
   ksh:
     type: uri_folder
-    path: azureml://datastores/workspaceblobstore/paths/totalseg-ksh
+    path: dynamic
 
 # Corrected environment schema to be an object, not a string.
 environment: azureml:totalseg-data-prep-env@latest

@@ -1,3 +1,10 @@
+'''
+***IMPORTANT***
+If you can, you the parallel version of this script instead 
+to dramatically reduce data processing time
+
+'''
+
 #!/usr/bin/env python3
 import nibabel as nib
 import argparse
