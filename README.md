@@ -145,3 +145,23 @@ See `LICENSE.md` for license information.
 - [TotalSegmentator](https://github.com/wasserth/TotalSegmentator) for the comprehensive anatomical segmentation dataset
 - [MedImageParse3D](https://github.com/microsoft/MedImageParse) for the foundation model
 - Azure Machine Learning for cloud infrastructure and MLOps capabilities
+
+## Viewing Remote Files
+
+A utility script is provided to view `.nii.gz` files directly from an Azure Storage URI.
+
+### Usage
+
+```bash
+./scripts/run_viewer.sh <azure_storage_uri> [sas_token]
+```
+
+- The script downloads the file to a temporary local directory.
+- It uses `azcopy` for downloading, which will use your Azure CLI login by default. You can also provide a SAS token.
+- It then launches an interactive Python-based NIfTI viewer.
+- The temporary files are cleaned up automatically when you close the viewer.
+
+### Prerequisites
+
+- `azcopy` must be installed.
+- The local conda environment (`envs/local_conda.yaml`) must be active to ensure `nibabel` and `matplotlib` are available.

@@ -6,11 +6,11 @@ az configure --defaults group=$RESOURCE_GROUP workspace=$WORKSPACE_NAME
 ### Create AzureML environment (if not exists)
 az ml environment create -f envs/data_prep_env.yaml
 
-export JOB_NAME=ksh-job-$(date +"%Y%m%d%H%M%S")
+export JOB_NAME=ksh-parallel-job-$(date +"%Y%m%d%H%M%S")
 
 ## Run AzureML Command Job
-az ml job create 
-  -f src/data_prep/data_prep_job.yaml \ 
+az ml job create \
+  -f src/data_prep/data_prep_job.yaml \
   --name $JOB_NAME \
   --set compute=$AZUREML_CPU_CLUSTER \
   --set outputs.ksh.path=azureml://datastores/workspaceblobstore/paths/${JOB_NAME}/totalseg-ksh

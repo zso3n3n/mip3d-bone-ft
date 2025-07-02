@@ -54,69 +54,58 @@ def process_subject(args):
             thread_safe_log("warning", f"[Thread-{thread_id}] Skipping subject {subj}: missing CT image.")
             return subj, local_counts, False, 0
 
-        # Check which joint-related bones exist for this subject
-        subject_bones = {}
+        # Check which individual bones exist for this subject
+        subject_bones = []
         for joint, bone_names in JOINTS.items():
-            available_bones = []
             for bone_name in bone_names:
                 bone_path = f"{subj}/segmentations/{bone_name}.nii.gz"
                 if bone_path in all_files:
-                    available_bones.append(bone_path)
-            
-            if available_bones:
-                subject_bones[joint] = available_bones
-                thread_safe_log("info", f"[Thread-{thread_id}] Subject {subj}: Found {len(available_bones)} bones for '{joint}'")
+                    subject_bones.append((bone_name, bone_path))
+                    thread_safe_log("info", f"[Thread-{thread_id}] Subject {subj}: Found bone '{bone_name}'")
 
         if not subject_bones:
-            thread_safe_log("warning", f"[Thread-{thread_id}] Skipping subject {subj}: no relevant joint bones found.")
+            thread_safe_log("warning", f"[Thread-{thread_id}] Skipping subject {subj}: no relevant bones found.")
             return subj, local_counts, False, 0
+
+        # Create subject-specific output directory
+        subject_dir = out / subj
+        subject_dir.mkdir(parents=True, exist_ok=True)
 
         # Extract and process files for this subject
         with tempfile.TemporaryDirectory() as tmpdir:
             # Each thread opens its own zip file handle to avoid conflicts
             with zipfile.ZipFile(zip_path, 'r') as z:
-                # Extract CT image
+                # Extract CT image once
                 z.extract(ct_path, tmpdir)
                 ct_nii = nib.load(pathlib.Path(tmpdir) / ct_path)
                 
-                # Process each joint that has bones
-                for joint, bone_paths in subject_bones.items():
-                    thread_safe_log("info", f"[Thread-{thread_id}] Subject {subj}: Creating mask for '{joint}' using {len(bone_paths)} bones")
+                # Save the CT image in the subject directory
+                img_dst = subject_dir / "image.nii.gz"
+                save_nifti(ct_nii, img_dst)
+                thread_safe_log("info", f"[Thread-{thread_id}] Subject {subj}: Saved CT image")
+                
+                # Process each individual bone
+                for bone_name, bone_path in subject_bones:
+                    thread_safe_log("info", f"[Thread-{thread_id}] Subject {subj}: Processing bone '{bone_name}'")
                     
-                    # Create output directory for this joint (thread-safe)
-                    dst = out / joint
-                    dst.mkdir(parents=True, exist_ok=True)
+                    # Extract bone mask
+                    z.extract(bone_path, tmpdir)
+                    bone_nii = nib.load(pathlib.Path(tmpdir) / bone_path)
+                    bone_data = bone_nii.get_fdata()
                     
-                    # Initialize combined mask with same shape as CT
-                    ct_data = ct_nii.get_fdata()
-                    combined_mask = np.zeros_like(ct_data, dtype=np.uint8)
+                    # Create binary mask
+                    bone_mask = (bone_data > 0).astype(np.uint8)
                     
-                    # Extract and combine all bone masks for this joint
-                    for bone_path in bone_paths:
-                        z.extract(bone_path, tmpdir)
-                        bone_nii = nib.load(pathlib.Path(tmpdir) / bone_path)
-                        bone_data = bone_nii.get_fdata()
-                        
-                        # Add this bone to the combined mask (binary OR operation)
-                        combined_mask = np.logical_or(combined_mask, bone_data > 0).astype(np.uint8)
+                    # Save bone mask with descriptive name
+                    mask_dst = subject_dir / f"{bone_name}_mask.nii.gz"
+                    mask_nii = nib.Nifti1Image(bone_mask, ct_nii.affine, ct_nii.header)
+                    save_nifti(mask_nii, mask_dst)
                     
-                    # Save CT image and combined mask for this joint
-                    subj_name = subj
-                    img_dst = dst / f"{subj_name}_image.nii.gz"
-                    msk_dst = dst / f"{subj_name}_mask.nii.gz"
-                    
-                    # Save CT image
-                    save_nifti(ct_nii, img_dst)
-                    
-                    # Save combined mask
-                    mask_nii = nib.Nifti1Image(combined_mask, ct_nii.affine, ct_nii.header)
-                    save_nifti(mask_nii, msk_dst)
-                    
-                    local_counts[joint] += 1
-                    thread_safe_log("info", f"[Thread-{thread_id}] Subject {subj}: Saved image/mask pair for '{joint}'")
+                    local_counts[bone_name] += 1
+                    thread_safe_log("info", f"[Thread-{thread_id}] Subject {subj}: Saved mask for '{bone_name}'")
 
         elapsed = time.time() - start_time
-        thread_safe_log("info", f"[Thread-{thread_id}] ✓ Subject {subj} completed in {elapsed:.1f}s")
+        thread_safe_log("info", f"[Thread-{thread_id}] ✓ Subject {subj} completed in {elapsed:.1f}s - saved {len(subject_bones)} masks")
         return subj, local_counts, True, elapsed
         
     except Exception as e:
@@ -192,8 +181,8 @@ def main(zip_path, out_dir, max_workers_override=None):
                     
                     if success:
                         processed_subjects += 1
-                        for joint, count in local_counts.items():
-                            file_counts[joint] += count
+                        for bone_name, count in local_counts.items():
+                            file_counts[bone_name] += count
                     else:
                         failed_subjects.append(subj_name)
                         
@@ -221,14 +210,20 @@ def main(zip_path, out_dir, max_workers_override=None):
         logging.warning(f"Failed subjects list: {failed_subjects[:10]}{'...' if len(failed_subjects) > 10 else ''}")
     
     logging.info("-" * 40)
-    for joint, count in file_counts.items():
-        logging.info(f"'{joint}' joint: {count} image/mask pairs created")
+    for bone_name, count in file_counts.items():
+        logging.info(f"'{bone_name}' bone: {count} masks created")
+    
+    # Calculate total number of subject directories created
+    total_masks = sum(file_counts.values())
+    logging.info(f"Total: {processed_subjects} subject directories with {total_masks} individual bone masks")
     
     if processed_subjects > 0:
         avg_time_per_subject = total_work_time / len(subjects)
         subjects_per_minute = processed_subjects / (total_time / 60) if total_time > 0 else 0
+        avg_masks_per_subject = total_masks / processed_subjects if processed_subjects > 0 else 0
         logging.info(f"Average processing time per subject (core time): {avg_time_per_subject:.1f} seconds")
         logging.info(f"Effective processing rate: {subjects_per_minute:.1f} subjects/minute")
+        logging.info(f"Average masks per subject: {avg_masks_per_subject:.1f}")
         
         # Calculate and log the actual speedup
         speedup = total_work_time / total_time if total_time > 0 else 0
