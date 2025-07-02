@@ -17,23 +17,28 @@ This repository implements a data preprocessing and model fine-tuning pipeline f
 
 ```
 mip3d-bone-ft/
-├── README.md                          
-├── LICENSE.md                          # Project license
+├── README.md
+├── LICENSE.md
 ├── 00_upload_data.sh                   # Script to upload raw data to Azure
 ├── 01_preprocess.sh                    # Main data preprocessing pipeline
 ├── 02_get_model.sh                     # Download pre-trained model
 ├── data/                               # Local data storage
-│   └── TotalSegmentator_v201.zip      # Raw TotalSegmentator dataset
+│   └── TotalSegmentator_v201.zip       # Raw TotalSegmentator dataset
 ├── envs/                               # Environment configurations
-│   ├── data_prep_env.yaml             # Azure ML environment for preprocessing
-│   └── local_conda.yaml               # Local development environment
+│   ├── data_prep_env.yaml              # Azure ML environment for preprocessing
+│   └── local_conda.yaml                # Local development environment
 ├── model/                              # Model artifacts and configurations
-│   └── MedImageParse3D/               # Pre-trained model directory
-│       └── mlflow_model_folder/       # MLflow packaged model
+│   └── MedImageParse3D/                # Pre-trained model directory
+│       └── mlflow_model_folder/        # MLflow packaged model
+├── scripts/                            # Utility scripts
+│   ├── download_sample.sh              # Download sample data for local testing
+│   └── view_nii.py                     # Interactive NIfTI file viewer
 └── src/                                # Source code
-    └── data_prep/                      # Data preprocessing modules
-        ├── data_prep_job.yaml         # Azure ML job configuration
-        └── extract_ksh.py              # Main extraction script
+    ├── data_prep/                      # Data preprocessing modules
+    │   ├── data_prep_job.yaml          # Azure ML job configuration
+    │   ├── extract_ksh.py              # Main extraction script
+    │   └── parallel_extract_ksh.py     # Parallelized extraction script
+    └── finetune/                       # Model fine-tuning modules (placeholder)
 ```
 
 ## Getting Started
@@ -92,9 +97,13 @@ Runs the preprocessing pipeline that:
 ```
 Downloads and sets up the pre-trained MedImageParse3D model.
 
+## Finetuning
+
+The `src/finetune/` directory is intended for scripts and modules related to fine-tuning the MedImageParse3D model on the preprocessed datasets. This is where the transfer learning process will be implemented to adapt the model for specialized bone segmentation tasks.
+
 ## Data Processing Details
 
-The preprocessing pipeline (`extract_ksh.py`) performs the following operations:
+The preprocessing pipeline (`extract_ksh.py` and `parallel_extract_ksh.py`) performs the following operations:
 
 1. **Data Extraction**: Processes TotalSegmentator v2.01 zip files containing CT scans and individual bone segmentations
 2. **Joint Grouping**: Combines related bones into anatomical joint regions:
@@ -117,6 +126,12 @@ The project uses Azure Machine Learning for:
 - **Input**: TotalSegmentator v2.01 format (CT scans + individual bone segmentations)
 - **Output**: NIfTI format (.nii.gz) with paired CT images and binary joint masks
 - **Naming Convention**: `{subject_id}_image.nii.gz` and `{subject_id}_mask.nii.gz`
+
+## Scripts
+
+The `scripts/` directory contains utility scripts for local development and testing:
+- `download_sample.sh`: Downloads a small sample of the data for quick local testing and validation.
+- `view_nii.py`: An interactive viewer to inspect NIfTI files (`.nii.gz`) locally.
 
 ## Dependencies
 
@@ -146,22 +161,18 @@ See `LICENSE.md` for license information.
 - [MedImageParse3D](https://github.com/microsoft/MedImageParse) for the foundation model
 - Azure Machine Learning for cloud infrastructure and MLOps capabilities
 
-## Viewing Remote Files
+## Viewing NIfTI Files
 
-A utility script is provided to view `.nii.gz` files directly from an Azure Storage URI.
+A utility script is provided to view `.nii.gz` files locally.
 
 ### Usage
 
 ```bash
-./scripts/run_viewer.sh <azure_storage_uri> [sas_token]
+python scripts/view_nii.py <path_to_nii_file>
 ```
 
-- The script downloads the file to a temporary local directory.
-- It uses `azcopy` for downloading, which will use your Azure CLI login by default. You can also provide a SAS token.
-- It then launches an interactive Python-based NIfTI viewer.
-- The temporary files are cleaned up automatically when you close the viewer.
+- The script launches an interactive Python-based NIfTI viewer.
 
 ### Prerequisites
 
-- `azcopy` must be installed.
 - The local conda environment (`envs/local_conda.yaml`) must be active to ensure `nibabel` and `matplotlib` are available.

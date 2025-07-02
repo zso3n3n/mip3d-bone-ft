@@ -96,13 +96,17 @@ def process_subject(args):
                     # Create binary mask
                     bone_mask = (bone_data > 0).astype(np.uint8)
                     
-                    # Save bone mask with descriptive name
-                    mask_dst = subject_dir / f"{bone_name}_mask.nii.gz"
-                    mask_nii = nib.Nifti1Image(bone_mask, ct_nii.affine, ct_nii.header)
-                    save_nifti(mask_nii, mask_dst)
-                    
-                    local_counts[bone_name] += 1
-                    thread_safe_log("info", f"[Thread-{thread_id}] Subject {subj}: Saved mask for '{bone_name}'")
+                    # Only save if the mask contains actual data (non-zero values)
+                    if np.any(bone_mask):
+                        # Save bone mask with descriptive name
+                        mask_dst = subject_dir / f"{bone_name}_mask.nii.gz"
+                        mask_nii = nib.Nifti1Image(bone_mask, ct_nii.affine, ct_nii.header)
+                        save_nifti(mask_nii, mask_dst)
+                        
+                        local_counts[bone_name] += 1
+                        thread_safe_log("info", f"[Thread-{thread_id}] Subject {subj}: Saved mask for '{bone_name}' (contains {np.sum(bone_mask)} voxels)")
+                    else:
+                        thread_safe_log("info", f"[Thread-{thread_id}] Subject {subj}: Skipping empty mask for '{bone_name}'")
 
         elapsed = time.time() - start_time
         thread_safe_log("info", f"[Thread-{thread_id}] ✓ Subject {subj} completed in {elapsed:.1f}s - saved {len(subject_bones)} masks")
