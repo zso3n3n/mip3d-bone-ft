@@ -1,0 +1,10 @@
+_target_: modeling.pixel_decoder.transformer_encoder_deform.MSDeformAttnPixelDecoder
+transformer_dropout: 0.0
+transformer_nheads: 8
+transformer_dim_feedforward: 1024
+transformer_enc_layers: 6
+transformer_in_features: ["res3", "res4", "res5"]
+common_stride: 4
+conv_dim: 512
+mask_dim: 512
+norm: "GN"

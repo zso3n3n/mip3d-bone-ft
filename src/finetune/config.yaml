@@ -1,0 +1,81 @@
+# Training configuration for MedImageParse3D bone segmentation fine-tuning
+
+# Model configuration
+model:
+  num_bone_classes: 17 
+  freeze_components: ['backbone']  # ['backbone', 'text_encoder', 'pixel_decoder']
+  pretrained_checkpoint: null  # Will be provided via command line
+
+# Dataset configuration
+dataset:
+  data_path: null  # Will be provided via command line
+  image_size: 512  
+  slice_sampling: "random"  # ['random', 'center', 'all']
+  num_slices_per_volume: 128 
+  modality: "CT" 
+  val_split: 0.2 
+  seed: 123
+
+# Training configuration
+training:
+  max_epochs: 1
+  batch_size: 4  # Per GPU batch size (effective batch size = batch_size * num_gpus * gradient_accumulation_steps)
+  gradient_accumulation_steps: 4  
+  num_workers: 4 
+  max_grad_norm: 1.0 
+  save_every: 5  # Save checkpoint every N epochs
+  checkpoint_dir: null  # Will be provided via command line
+
+# Optimizer configuration
+optimizer:
+  type: "adamw"
+  learning_rates:
+    backbone: 1e-5
+    head: 1e-4
+    text_encoder: 5e-6
+    new_components: 1e-3
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+
+# Learning rate scheduler
+scheduler:
+  type: "cosine"  # ['cosine', 'polynomial']
+  max_epochs: 100
+  min_lr: 1e-7
+  step_per_batch: false  # Whether to step per batch or per epoch
+  power: 0.9 
+
+# Loss configuration
+loss:
+  weights:
+    segmentation: 1.0
+    object_existence: 0.1
+    bone_classification: 0.0
+  
+  segmentation:
+    type: "combo"  # 'combo', 'dice', 'focal', 'tversky'
+    dice_weight: 0.5
+    focal_weight: 0.3
+    tversky_weight: 0.2
+    focal_alpha: 1.0
+    focal_gamma: 2.0
+    tversky_alpha: 0.3  # Weight for false positives
+    tversky_beta: 0.7   # Weight for false negatives
+
+# Logging configuration
+logging:
+  project_name: "medimageparse3d-bone-finetune"
+  run_name: "default-run"  # Will be overridden by job name automatically
+  log_every: 10  # Log every N steps
+
+# Multi-GPU configuration (for FSDP)
+distributed:
+  backend: "nccl"
+  find_unused_parameters: false
+
+# Data augmentation (applied in dataset)
+augmentation:
+  rotation_range: 15      # Degrees
+  scale_range: [0.9, 1.1] # Scale factor range
+  intensity_range: [0.8, 1.2]  # Intensity multiplication range
+  elastic_deformation: false

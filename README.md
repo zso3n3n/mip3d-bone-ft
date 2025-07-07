@@ -1,4 +1,4 @@
-# mip3d-bone-ft
+# MedImageParse-3d Bone Finetuning
 
 A fine-tuning pipeline for MedImageParse3D focused on bone segmentation in medical imaging, specifically targeting knee, shoulder, and hip joint regions from TotalSegmentator data.
 

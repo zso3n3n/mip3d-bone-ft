@@ -1,0 +1,7 @@
+defaults:
+  - _self_
+  - backbone: d2focal
+  - sem_seg_head: maskformer_head
+_target_: MedImageParse3d.modeling.seem.SEEMModel
+convolute_outputs: False
+out_channels_1: 10

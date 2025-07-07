@@ -1,6 +1,6 @@
 '''
 ***IMPORTANT***
-If you can, you the parallel version of this script instead 
+If you can, use the parallel version of this script 
 to dramatically reduce data processing time
 
 '''

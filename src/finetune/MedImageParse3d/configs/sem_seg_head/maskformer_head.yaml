@@ -1,0 +1,4 @@
+defaults:
+  - pixel_decoder: transformer_encoder_fpn
+  - predictor: seem_decoder_3D
+_target_: modeling.seem.MaskFormerHead

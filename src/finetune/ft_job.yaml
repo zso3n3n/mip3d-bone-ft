@@ -1,0 +1,42 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
+
+type: command
+experiment_name: "MedImageParse3d-Bone-Finetune"
+description: "Multi-node FSDP fine-tuning of MedImageParse3D for knee, shoulder, hip bone segmentation"
+
+code: .
+
+command: >
+  python train.py
+  --config ${{inputs.config_file}}
+  --checkpoint ${{inputs.model_checkpoint}}
+  --data_path ${{inputs.totalseg_data}}
+  --output_dir ${{outputs.model_output}}
+  --run_name $AZUREML_JOB_NAME
+
+inputs:
+  totalseg_data:
+    type: uri_folder
+    path: azureml:totalseg-ksh@latest
+  model_checkpoint:
+    type: uri_file  
+    path: azureml:mip3d-base-checkpoint@latest
+  config_file:
+    type: uri_file
+    path: config.yaml
+
+outputs:
+  model_output:
+    type: uri_folder
+    path: dynamic
+
+compute: dynamic
+environment: azureml:medimageparse3d-finetune@latest
+
+distribution:
+  type: pytorch
+  process_count_per_instance: 4
+
+resources:
+  instance_count: 2
+  instance_type: Standard_NC24ads_A100_v4
