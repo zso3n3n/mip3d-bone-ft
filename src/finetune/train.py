@@ -43,12 +43,7 @@ def install_detectron2():
 # Install detectron2 before other imports that depend on it
 install_detectron2()
 
-# Add the local MedImageParse3d code path
-current_dir = os.path.dirname(os.path.abspath(__file__))
-mip3d_path = os.path.join(current_dir, 'MedImageParse3d')
-sys.path.insert(0, mip3d_path)
-print(f"✅ Added MedImageParse3d to Python path: {mip3d_path}")
-
+# Import dependencies (no more sys.path manipulation needed)
 from dataset import TotalSegKSHDataset
 from model import MedImageParse3DFinetune
 from trainer import FinetuneTrainer
@@ -72,13 +67,14 @@ def setup_distributed():
     rank = int(os.environ.get('RANK', 0))
     
     if world_size > 1:
-        # Initialize distributed training
-        dist.init_process_group(
-            backend='nccl',
-            init_method='env://',
-            world_size=world_size,
-            rank=rank
-        )
+        # Only initialize if not already initialized (AzureML's torchrun does this)
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend='nccl',
+                init_method='env://',
+                world_size=world_size,
+                rank=rank
+            )
         torch.cuda.set_device(local_rank)
     
     return local_rank, world_size, rank
@@ -115,12 +111,12 @@ def create_model(config: dict, checkpoint_path: str = None) -> MedImageParse3DFi
 
 
 def create_datasets(config: dict):
-    """Create training and validation datasets."""
+    """Create training and validation datasets efficiently."""
     
     dataset_config = config['dataset']
     
-    # Create full dataset
-    full_dataset = TotalSegKSHDataset(
+    # Create training dataset (with augmentation)
+    train_full_dataset = TotalSegKSHDataset(
         data_path=dataset_config['data_path'],
         image_size=dataset_config['image_size'],
         slice_sampling=dataset_config['slice_sampling'],
@@ -129,19 +125,8 @@ def create_datasets(config: dict):
         modality=dataset_config['modality']
     )
     
-    # Split into train/val
-    total_size = len(full_dataset)
-    val_size = int(total_size * dataset_config['val_split'])
-    train_size = total_size - val_size
-    
-    train_dataset, val_dataset = random_split(
-        full_dataset, 
-        [train_size, val_size],
-        generator=torch.Generator().manual_seed(dataset_config['seed'])
-    )
-    
-    # Create validation dataset with no augmentation
-    val_dataset_clean = TotalSegKSHDataset(
+    # Create validation dataset (without augmentation)
+    val_full_dataset = TotalSegKSHDataset(
         data_path=dataset_config['data_path'],
         image_size=dataset_config['image_size'],
         slice_sampling="center",  # Use center slices for validation
@@ -150,10 +135,24 @@ def create_datasets(config: dict):
         modality=dataset_config['modality']
     )
     
-    # Use only validation indices
-    val_dataset_clean.samples = [val_dataset_clean.samples[i] for i in val_dataset.indices]
+    # Split indices instead of creating datasets twice
+    total_size = len(train_full_dataset)
+    val_size = int(total_size * dataset_config['val_split'])
+    train_size = total_size - val_size
     
-    return train_dataset, val_dataset_clean
+    # Create random indices for splitting
+    indices = list(range(total_size))
+    torch.manual_seed(dataset_config['seed'])
+    shuffled_indices = torch.randperm(total_size).tolist()
+    
+    train_indices = shuffled_indices[:train_size]
+    val_indices = shuffled_indices[train_size:]
+    
+    # Create subset datasets
+    train_dataset = torch.utils.data.Subset(train_full_dataset, train_indices)
+    val_dataset = torch.utils.data.Subset(val_full_dataset, val_indices)
+    
+    return train_dataset, val_dataset
 
 
 def main():
@@ -179,17 +178,13 @@ def main():
     if args.output_dir:
         config['training']['checkpoint_dir'] = args.output_dir
     
-    # Auto-sync run name with job name
+    # Print job name info for logging purposes
     if args.run_name:
-        config['logging']['run_name'] = args.run_name
         if local_rank == 0:
-            print(f"Using provided run name: {args.run_name}")
+            print(f"Job name: {args.run_name}")
     elif 'AZUREML_JOB_NAME' in os.environ:
-        config['logging']['run_name'] = os.environ['AZUREML_JOB_NAME']
         if local_rank == 0:
-            print(f"Auto-synced run name with AzureML job name: {config['logging']['run_name']}")
-    elif local_rank == 0:
-        print(f"Using default run name from config: {config['logging']['run_name']}")
+            print(f"AzureML job name: {os.environ['AZUREML_JOB_NAME']}")
     
     # Print configuration on main process
     if local_rank == 0:

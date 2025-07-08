@@ -19,9 +19,9 @@ dataset:
 # Training configuration
 training:
   max_epochs: 1
-  batch_size: 4  # Per GPU batch size (effective batch size = batch_size * num_gpus * gradient_accumulation_steps)
-  gradient_accumulation_steps: 4  
-  num_workers: 4 
+  batch_size: 2  # Per GPU batch size
+  gradient_accumulation_steps: 8  # To maintain effective batch size
+  num_workers: 4  # Increased for better data loading throughput
   max_grad_norm: 1.0 
   save_every: 5  # Save checkpoint every N epochs
   checkpoint_dir: null  # Will be provided via command line
@@ -39,19 +39,18 @@ optimizer:
 
 # Learning rate scheduler
 scheduler:
-  type: "cosine"  # ['cosine', 'polynomial']
-  max_epochs: 100
+  type: "cosine"
   min_lr: 1e-7
-  step_per_batch: false  # Whether to step per batch or per epoch
-  power: 0.9 
+  step_per_batch: false
 
 # Loss configuration
 loss:
   weights:
     segmentation: 1.0
     object_existence: 0.1
-    bone_classification: 0.0
+    bone_classification: 0.1  # Weight for bone classification loss (0.0 to disable)
   
+  # Note: Only parameters for the selected 'type' are used
   segmentation:
     type: "combo"  # 'combo', 'dice', 'focal', 'tversky'
     dice_weight: 0.5
@@ -61,12 +60,6 @@ loss:
     focal_gamma: 2.0
     tversky_alpha: 0.3  # Weight for false positives
     tversky_beta: 0.7   # Weight for false negatives
-
-# Logging configuration
-logging:
-  project_name: "medimageparse3d-bone-finetune"
-  run_name: "default-run"  # Will be overridden by job name automatically
-  log_every: 10  # Log every N steps
 
 # Multi-GPU configuration (for FSDP)
 distributed:

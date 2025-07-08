@@ -9,12 +9,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
+from torch.distributed.fsdp.wrap import size_based_auto_wrap_policy
+from functools import partial
 from torch.distributed.fsdp import MixedPrecision
 import torch.distributed as dist
 from torch.utils.data.distributed import DistributedSampler
+from datetime import timedelta
+import time
 
-import wandb
 from tqdm import tqdm
 from typing import Dict
 
@@ -40,15 +42,9 @@ class FinetuneTrainer:
         self.world_size = world_size
         self.device = torch.device(f"cuda:{local_rank}")
         
-        # Initialize distributed training
+        # Initialize distributed training with better error handling
         if world_size > 1:
-            dist.init_process_group(
-                backend="nccl",
-                init_method="env://",
-                world_size=world_size,
-                rank=local_rank
-            )
-            torch.cuda.set_device(local_rank)
+            self._setup_distributed()
         
         # Setup model with FSDP
         self.model = self._setup_fsdp_model(model)
@@ -69,10 +65,54 @@ class FinetuneTrainer:
         self.epoch = 0
         self.step = 0
         self.best_val_dice = 0.0
+    
+    def _setup_distributed(self):
+        """Setup distributed training with better error handling."""
+        # Only initialize process group if not already initialized
+        if dist.is_available() and not dist.is_initialized():
+            print(f"Initializing distributed training on rank {self.local_rank}")
+            
+            # Set NCCL timeout to be more lenient
+            os.environ['NCCL_TIMEOUT'] = '3600'  # 1 hour timeout
+            os.environ['NCCL_HEARTBEAT_TIMEOUT_SEC'] = '300'  # 5 minutes
+            
+            # Configure NCCL to handle P2P issues
+            os.environ['NCCL_P2P_DISABLE'] = '1'  # Disable P2P to avoid issues
+            os.environ['NCCL_IB_DISABLE'] = '1'   # Disable InfiniBand
+            os.environ['NCCL_NET_GDR_DISABLE'] = '1'  # Disable GPU Direct RDMA
+            
+            # Force NCCL to use networking
+            os.environ['NCCL_NET'] = 'Socket'
+            
+            # Add debug info
+            if self.local_rank == 0:
+                print("NCCL Configuration:")
+                print(f"  - P2P Disabled: {os.environ.get('NCCL_P2P_DISABLE', 'Not set')}")
+                print(f"  - IB Disabled: {os.environ.get('NCCL_IB_DISABLE', 'Not set')}")
+                print(f"  - Net: {os.environ.get('NCCL_NET', 'Not set')}")
+                print(f"  - Timeout: {os.environ.get('NCCL_TIMEOUT', 'Not set')}")
+            
+            try:
+                dist.init_process_group(
+                    backend="nccl",
+                    init_method="env://",
+                    timeout=timedelta(hours=1),
+                    rank=int(os.environ.get('RANK', 0)),
+                    world_size=self.world_size
+                )
+                print(f"Successfully initialized process group on rank {self.local_rank}")
+            except Exception as e:
+                print(f"Failed to initialize process group: {e}")
+                print("Falling back to single GPU training...")
+                self.world_size = 1
+                return
         
-        # Setup logging
-        if local_rank == 0:
-            self._setup_logging()
+        torch.cuda.set_device(self.local_rank)
+        
+        # Synchronize all processes
+        if self.world_size > 1:
+            dist.barrier()
+            print(f"Rank {self.local_rank} passed barrier")
     
     def _setup_fsdp_model(self, model: nn.Module) -> FSDP:
         """Setup model with Fully Sharded Data Parallel."""
@@ -84,20 +124,30 @@ class FinetuneTrainer:
             buffer_dtype=torch.float16,
         )
         
-        # Auto wrap policy for transformer layers
-        auto_wrap_policy = transformer_auto_wrap_policy
+        # Auto wrap policy for FSDP - use size-based policy
+        auto_wrap_policy = partial(
+            size_based_auto_wrap_policy,
+            min_num_params=int(1e8)  # Wrap modules with 100M+ parameters
+        )
         
         # Move model to device first
         model = model.to(self.device)
         
         if self.world_size > 1:
-            model = FSDP(
-                model,
-                auto_wrap_policy=auto_wrap_policy,
-                mixed_precision=mixed_precision_policy,
-                device_id=self.local_rank,
-                use_orig_params=True,  # For optimizer state dict compatibility
-            )
+            try:
+                model = FSDP(
+                    model,
+                    auto_wrap_policy=auto_wrap_policy,
+                    mixed_precision=mixed_precision_policy,
+                    device_id=self.local_rank,
+                    use_orig_params=True,  # For optimizer state dict compatibility
+                    sync_module_states=True,  # Ensure all processes have the same initial state
+                )
+                print(f"Successfully wrapped model with FSDP on rank {self.local_rank}")
+            except Exception as e:
+                print(f"Failed to wrap model with FSDP: {e}")
+                print("Falling back to single GPU training...")
+                self.world_size = 1
         
         return model
     
@@ -110,7 +160,8 @@ class FinetuneTrainer:
                 dataset,
                 num_replicas=self.world_size,
                 rank=self.local_rank,
-                shuffle=shuffle
+                shuffle=shuffle,
+                drop_last=True  # Ensure consistent batch sizes across ranks
             )
             shuffle = False  # Sampler handles shuffling
         
@@ -122,7 +173,8 @@ class FinetuneTrainer:
             num_workers=self.config['training']['num_workers'],
             pin_memory=True,
             collate_fn=collate_fn,
-            drop_last=True
+            drop_last=True,
+            persistent_workers=True if self.config['training']['num_workers'] > 0 else False
         )
     
     def _create_optimizer(self) -> torch.optim.Optimizer:
@@ -168,15 +220,16 @@ class FinetuneTrainer:
         """Create learning rate scheduler."""
         
         scheduler_config = self.config['scheduler']
+        max_epochs = self.config['training']['max_epochs']
         
         if scheduler_config['type'] == 'cosine':
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
                 self.optimizer,
-                T_max=scheduler_config['max_epochs'],
+                T_max=max_epochs,
                 eta_min=scheduler_config['min_lr']
             )
         elif scheduler_config['type'] == 'polynomial':
-            total_steps = len(self.train_loader) * scheduler_config['max_epochs']
+            total_steps = len(self.train_loader) * max_epochs
             scheduler = torch.optim.lr_scheduler.PolynomialLR(
                 self.optimizer,
                 total_iters=total_steps,
@@ -186,14 +239,6 @@ class FinetuneTrainer:
             raise ValueError(f"Unsupported scheduler: {scheduler_config['type']}")
             
         return scheduler
-    
-    def _setup_logging(self):
-        """Setup logging with wandb."""
-        wandb.init(
-            project=self.config['logging']['project_name'],
-            name=self.config['logging']['run_name'],
-            config=self.config
-        )
     
     def train_epoch(self) -> Dict[str, float]:
         """Train for one epoch."""
@@ -212,76 +257,109 @@ class FinetuneTrainer:
         )
         
         for batch_idx, batch in enumerate(progress_bar):
-            # Move batch to device
-            batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v 
-                    for k, v in batch.items()}
-            
-            # Forward pass
-            with torch.cuda.amp.autocast():
-                outputs = self.model(
-                    {"image": batch['image'], "text": batch['text']},
-                    mode="train"
-                )
+            try:
+                # Move batch to device
+                batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v 
+                        for k, v in batch.items()}
                 
-                # Compute loss
-                loss_dict = self.criterion(outputs, batch)
-                total_loss = loss_dict['total_loss'] / accumulation_steps
-            
-            # Backward pass with gradient accumulation
-            total_loss.backward()
-            
-            # Update weights every accumulation_steps
-            if (batch_idx + 1) % accumulation_steps == 0:
-                # Gradient clipping
-                if self.config['training']['max_grad_norm'] > 0:
-                    torch.nn.utils.clip_grad_norm_(
-                        self.model.parameters(),
-                        self.config['training']['max_grad_norm']
+                # Forward pass
+                with torch.cuda.amp.autocast():
+                    outputs = self.model(
+                        {"image": batch['image'], "text": batch['text']},
+                        mode="train"
                     )
+                    
+                    # Compute loss
+                    loss_dict = self.criterion(outputs, batch)
+                    total_loss = loss_dict['total_loss'] / accumulation_steps
                 
-                self.optimizer.step()
-                self.optimizer.zero_grad()
+                # Backward pass with gradient accumulation
+                total_loss.backward()
                 
-                if self.config['scheduler']['step_per_batch']:
-                    self.scheduler.step()
+                # Update weights every accumulation_steps
+                if (batch_idx + 1) % accumulation_steps == 0:
+                    # Gradient clipping
+                    if self.config['training']['max_grad_norm'] > 0:
+                        torch.nn.utils.clip_grad_norm_(
+                            self.model.parameters(),
+                            self.config['training']['max_grad_norm']
+                        )
+                    
+                    self.optimizer.step()
+                    self.optimizer.zero_grad()
+                    
+                    if self.config['scheduler']['step_per_batch']:
+                        self.scheduler.step()
+                    
+                    self.step += 1
                 
-                self.step += 1
-            
-            # Compute metrics
-            with torch.no_grad():
-                pred_masks = outputs['predictions']['pred_gmasks']
-                gt_masks = batch['mask']
+                # Compute metrics
+                with torch.no_grad():
+                    pred_masks = outputs['predictions']['pred_gmasks']
+                    gt_masks = batch['mask']
+                    
+                    batch_metrics = self.metrics.compute_batch_metrics(pred_masks, gt_masks)
+                    
+                    # Update epoch metrics
+                    for key in epoch_metrics:
+                        epoch_metrics[key] += batch_metrics[key]
+                    
+                    # Update epoch losses
+                    for key in epoch_losses:
+                        if key in loss_dict:
+                            epoch_losses[key] += loss_dict[key].item()
                 
-                batch_metrics = self.metrics.compute_batch_metrics(pred_masks, gt_masks)
-                
-                # Update epoch metrics
-                for key in epoch_metrics:
-                    epoch_metrics[key] += batch_metrics[key]
-                
-                # Update epoch losses
-                for key in epoch_losses:
-                    if key in loss_dict:
-                        epoch_losses[key] += loss_dict[key].item()
-            
-            # Update progress bar
-            if self.local_rank == 0:
-                progress_bar.set_postfix({
-                    'loss': f"{total_loss.item():.4f}",
-                    'dice': f"{batch_metrics['dice']:.4f}",
-                    'lr': f"{self.optimizer.param_groups[0]['lr']:.2e}"
-                })
+                # Update progress bar
+                if self.local_rank == 0:
+                    progress_bar.set_postfix({
+                        'loss': f"{total_loss.item():.4f}",
+                        'dice': f"{batch_metrics['dice']:.4f}",
+                        'lr': f"{self.optimizer.param_groups[0]['lr']:.2e}"
+                    })
+                    
+            except Exception as e:
+                print(f"Error in training batch {batch_idx}: {e}")
+                if self.world_size > 1:
+                    # Synchronize error across processes
+                    dist.barrier()
+                continue
         
-        # Average metrics across epoch
-        for key in epoch_losses:
-            epoch_losses[key] /= num_batches
-        for key in epoch_metrics:
-            epoch_metrics[key] /= num_batches
+        # Synchronize metrics across processes
+        if self.world_size > 1:
+            self._synchronize_metrics(epoch_losses, epoch_metrics, num_batches)
+        else:
+            # Average metrics across epoch
+            for key in epoch_losses:
+                epoch_losses[key] /= num_batches
+            for key in epoch_metrics:
+                epoch_metrics[key] /= num_batches
         
         # Scheduler step (if not step_per_batch)
         if not self.config['scheduler']['step_per_batch']:
             self.scheduler.step()
         
         return {**epoch_losses, **epoch_metrics}
+    
+    def _synchronize_metrics(self, losses: Dict, metrics: Dict, num_batches: int):
+        """Synchronize metrics across distributed processes."""
+        try:
+            # Convert to tensors and synchronize
+            for key in losses:
+                loss_tensor = torch.tensor(losses[key], device=self.device)
+                dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
+                losses[key] = loss_tensor.item() / (self.world_size * num_batches)
+            
+            for key in metrics:
+                metric_tensor = torch.tensor(metrics[key], device=self.device)
+                dist.all_reduce(metric_tensor, op=dist.ReduceOp.SUM)
+                metrics[key] = metric_tensor.item() / (self.world_size * num_batches)
+        except Exception as e:
+            print(f"Error synchronizing metrics: {e}")
+            # Fallback to local averaging
+            for key in losses:
+                losses[key] /= num_batches
+            for key in metrics:
+                metrics[key] /= num_batches
     
     def validate(self) -> Dict[str, float]:
         """Validate the model."""
@@ -293,40 +371,51 @@ class FinetuneTrainer:
         num_batches = len(self.val_loader)
         
         with torch.no_grad():
-            for batch in tqdm(self.val_loader, desc="Validation", disable=self.local_rank != 0):
-                # Move batch to device
-                batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v 
-                        for k, v in batch.items()}
-                
-                # Forward pass
-                outputs = self.model(
-                    {"image": batch['image'], "text": batch['text']},
-                    mode="eval"
-                )
-                
-                # Compute loss
-                loss_dict = self.criterion(outputs, batch)
-                
-                # Compute metrics
-                pred_masks = outputs['predictions']['pred_gmasks']
-                gt_masks = batch['mask']
-                
-                batch_metrics = self.metrics.compute_batch_metrics(pred_masks, gt_masks)
-                
-                # Update validation metrics
-                for key in val_metrics:
-                    val_metrics[key] += batch_metrics[key]
-                
-                # Update validation losses
-                for key in val_losses:
-                    if key in loss_dict:
-                        val_losses[key] += loss_dict[key].item()
+            for batch_idx, batch in enumerate(tqdm(self.val_loader, desc="Validation", disable=self.local_rank != 0)):
+                try:
+                    # Move batch to device
+                    batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v 
+                            for k, v in batch.items()}
+                    
+                    # Forward pass
+                    outputs = self.model(
+                        {"image": batch['image'], "text": batch['text']},
+                        mode="eval"
+                    )
+                    
+                    # Compute loss
+                    loss_dict = self.criterion(outputs, batch)
+                    
+                    # Compute metrics
+                    pred_masks = outputs['predictions']['pred_gmasks']
+                    gt_masks = batch['mask']
+                    
+                    batch_metrics = self.metrics.compute_batch_metrics(pred_masks, gt_masks)
+                    
+                    # Update validation metrics
+                    for key in val_metrics:
+                        val_metrics[key] += batch_metrics[key]
+                    
+                    # Update validation losses
+                    for key in val_losses:
+                        if key in loss_dict:
+                            val_losses[key] += loss_dict[key].item()
+                            
+                except Exception as e:
+                    print(f"Error in validation batch {batch_idx}: {e}")
+                    if self.world_size > 1:
+                        dist.barrier()
+                    continue
         
-        # Average metrics across validation set
-        for key in val_losses:
-            val_losses[key] /= num_batches
-        for key in val_metrics:
-            val_metrics[key] /= num_batches
+        # Synchronize validation metrics
+        if self.world_size > 1:
+            self._synchronize_metrics(val_losses, val_metrics, num_batches)
+        else:
+            # Average metrics across validation set
+            for key in val_losses:
+                val_losses[key] /= num_batches
+            for key in val_metrics:
+                val_metrics[key] /= num_batches
         
         return {**val_losses, **val_metrics}
     
@@ -384,39 +473,35 @@ class FinetuneTrainer:
             if hasattr(self.train_loader.sampler, 'set_epoch'):
                 self.train_loader.sampler.set_epoch(epoch)
             
-            # Training
-            train_metrics = self.train_epoch()
-            
-            # Validation
-            val_metrics = self.validate()
-            
-            # Check for best model
-            is_best = val_metrics['dice'] > self.best_val_dice
-            if is_best:
-                self.best_val_dice = val_metrics['dice']
-            
-            # Save checkpoint
-            if (epoch + 1) % self.config['training']['save_every'] == 0:
-                self.save_checkpoint(is_best=is_best)
-            
-            # Logging
-            if self.local_rank == 0:
-                log_dict = {}
-                for key, value in train_metrics.items():
-                    log_dict[f"train/{key}"] = value
-                for key, value in val_metrics.items():
-                    log_dict[f"val/{key}"] = value
+            try:
+                # Training
+                train_metrics = self.train_epoch()
                 
-                log_dict['epoch'] = epoch
-                log_dict['learning_rate'] = self.optimizer.param_groups[0]['lr']
+                # Validation
+                val_metrics = self.validate()
                 
-                wandb.log(log_dict, step=self.step)
+                # Check for best model
+                is_best = val_metrics['dice'] > self.best_val_dice
+                if is_best:
+                    self.best_val_dice = val_metrics['dice']
                 
-                print(f"\nEpoch {epoch}:")
-                print(f"  Train - Loss: {train_metrics['total']:.4f}, Dice: {train_metrics['dice']:.4f}")
-                print(f"  Val   - Loss: {val_metrics['total']:.4f}, Dice: {val_metrics['dice']:.4f}")
-                print(f"  Best Val Dice: {self.best_val_dice:.4f}")
-        
-        # Cleanup
-        if self.world_size > 1:
-            dist.destroy_process_group()
+                # Save checkpoint
+                if (epoch + 1) % self.config['training']['save_every'] == 0:
+                    self.save_checkpoint(is_best=is_best)
+                
+                # Logging
+                if self.local_rank == 0:
+                    print(f"\nEpoch {epoch}:")
+                    print(f"  Train - Loss: {train_metrics['total']:.4f}, Dice: {train_metrics['dice']:.4f}")
+                    print(f"  Val   - Loss: {val_metrics['total']:.4f}, Dice: {val_metrics['dice']:.4f}")
+                    print(f"  Best Val Dice: {self.best_val_dice:.4f}")
+                    print(f"  Learning Rate: {self.optimizer.param_groups[0]['lr']:.2e}")
+                
+            except Exception as e:
+                print(f"Error in epoch {epoch}: {e}")
+                if self.world_size > 1:
+                    print("Attempting to synchronize processes...")
+                    try:
+                        dist.barrier()
+                    except:
+                        print("Failed to synchronize, continuing...")

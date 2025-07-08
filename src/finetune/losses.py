@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from typing import Dict
+import re
 
 
 class DiceLoss(nn.Module):
@@ -184,6 +185,15 @@ class SegmentationLoss(nn.Module):
         self.seg_weight = config['weights']['segmentation']
         self.existence_weight = config['weights']['object_existence']
         self.classification_weight = config['weights'].get('bone_classification', 0.0)
+        
+        # Bone class mapping for text prompts
+        self.bone_class_map = {
+            'femur_left': 0, 'femur_right': 1, 'hip_left': 2, 'hip_right': 3,
+            'sacrum': 4, 'humerus_left': 5, 'humerus_right': 6, 'scapula_left': 7,
+            'scapula_right': 8, 'clavicula_left': 9, 'clavicula_right': 10,
+            'patella_left': 11, 'patella_right': 12, 'tibia_left': 13, 'tibia_right': 14,
+            'fibula_left': 15, 'fibula_right': 16
+        }
     
     def forward(self, outputs: Dict, targets: Dict) -> Dict[str, torch.Tensor]:
         """
@@ -216,11 +226,19 @@ class SegmentationLoss(nn.Module):
         # Bone classification loss (if applicable)
         classification_loss = torch.tensor(0.0, device=pred_masks.device)
         if self.classification_weight > 0 and predictions.get('bone_logits') is not None:
-            # Map text prompts to class IDs
+            # Extract bone class from text prompts
             text_prompts = targets['text']
-            # This would need to be implemented based on your bone class mapping
-            # For now, skip bone classification loss
-            pass
+            class_targets = []
+            
+            for prompt in text_prompts:
+                # Extract bone name from prompt (format: "segment the {bone_name}")
+                bone_name = self._extract_bone_name(prompt)
+                class_id = self.bone_class_map.get(bone_name, 0)  # Default to 0 if not found
+                class_targets.append(class_id)
+            
+            class_targets = torch.tensor(class_targets, device=pred_masks.device)
+            bone_logits = predictions['bone_logits']
+            classification_loss = self.bone_classification_loss(bone_logits, class_targets)
         
         # Total loss
         total_loss = (
@@ -243,6 +261,37 @@ class SegmentationLoss(nn.Module):
                     loss_dict[f"seg_{key}"] = value
         
         return loss_dict
+
+    def _extract_bone_name(self, prompt: str) -> str:
+        """
+        Extract bone name from text prompt.
+        
+        Args:
+            prompt: Text prompt (e.g., "segment the femur_left")
+            
+        Returns:
+            Bone name (e.g., "femur_left")
+        """
+        # Remove common prefixes and suffixes
+        prompt = prompt.lower().strip()
+        
+        # Handle different prompt formats
+        if "segment the " in prompt:
+            bone_name = prompt.replace("segment the ", "")
+        elif "segment " in prompt:
+            bone_name = prompt.replace("segment ", "")
+        elif "find the " in prompt:
+            bone_name = prompt.replace("find the ", "")
+        elif "detect " in prompt:
+            bone_name = prompt.replace("detect ", "")
+        else:
+            # Fallback: assume the last word is the bone name
+            bone_name = prompt.split()[-1]
+        
+        # Clean up the bone name
+        bone_name = bone_name.strip().replace(" ", "_")
+        
+        return bone_name
 
 
 class ValidationLoss(nn.Module):

@@ -717,7 +717,6 @@ class D2FocalNet(FocalNet, Backbone):
         frozen_stages=-1,
         focal_levels=[2, 2, 2, 2],
         focal_windows=[9, 9, 9, 9],
-        use_pre_norms=[False, False, False, False],
         use_conv_embed=False,
         use_postln=False,
         use_postln_in_modulation=False,

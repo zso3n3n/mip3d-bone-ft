@@ -1,1 +1,1 @@
-_target_: modeling.pixel_decoder.msdeformattn.MSDeformAttnPixelDecoder
+_target_: MedImageParse3d.modeling.pixel_decoder.msdeformattn.MSDeformAttnPixelDecoder

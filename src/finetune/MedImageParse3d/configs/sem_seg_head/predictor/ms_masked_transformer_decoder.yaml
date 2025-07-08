@@ -1,1 +1,1 @@
-_target_: modeling.transformer_decoder.mask2former_transformer_decoder.MultiScaleMaskedTransformerDecoder
+_target_: MedImageParse3d.modeling.transformer_decoder.mask2former_transformer_decoder.MultiScaleMaskedTransformerDecoder

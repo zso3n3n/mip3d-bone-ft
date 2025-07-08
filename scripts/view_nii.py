@@ -279,7 +279,7 @@ if __name__ == "__main__":
     main()
 
 """
-python scripts/view_nii.py <subject_directory_path> [--info-only]
+USAGE:
 
 Example:
 python scripts/view_nii.py data/tmp_viewer/s0000

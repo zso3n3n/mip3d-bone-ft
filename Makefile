@@ -9,11 +9,11 @@ upload-data:
 	./scripts/upload_data_to_aml.sh
 
 download-model:
-	@echo "Downloading pre-trained model from AzureML"
+	@echo "Downloading pre-trained model from Azure"
 	./scripts/download_model.sh
 
 upload-model:
-	@echo "Uploading fine-tuned model to AzureML"
+	@echo "Uploading fine-tuned model to AzureML as a data asset..."
 	./scripts/upload_model_to_aml.sh
 
 preprocess:
@@ -29,5 +29,5 @@ data-env:
 	./scripts/create_data_env.sh
 
 finetune-env:
-	@echo "Setting up fine-tuning environment..."
+	@echo "Creating Finetune Environment in AzureML..."
 	./scripts/create_finetune_env.sh
