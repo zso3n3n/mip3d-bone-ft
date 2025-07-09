@@ -1,64 +1,76 @@
 """
-Loss functions for fine-tuning MedImageParse3D bone segmentation.
+Loss functions for MedImageParse3D bone segmentation fine-tuning.
 """
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Dict
-import re
+from typing import Dict, List
 
 
 class DiceLoss(nn.Module):
     """Dice loss for segmentation."""
     
-    def __init__(self, smooth: float = 1e-6):
+    def __init__(self, smooth: float = 1.0, include_background: bool = False):
         super().__init__()
         self.smooth = smooth
+        self.include_background = include_background
     
-    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def forward(self, predictions: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            pred: Predicted masks (B, 1, H, W)
-            target: Ground truth masks (B, 1, H, W)
+            predictions: [B, C, H, W] or [B, 1, H, W]
+            targets: [B, 1, H, W] or [B, H, W]
         """
-        pred = torch.sigmoid(pred)
+        if predictions.dim() == 4 and predictions.size(1) > 1:
+            predictions = torch.softmax(predictions, dim=1)
+        else:
+            predictions = torch.sigmoid(predictions)
         
-        # Flatten
-        pred_flat = pred.view(pred.size(0), -1)
-        target_flat = target.view(target.size(0), -1)
+        if targets.dim() == 3:
+            targets = targets.unsqueeze(1)
         
-        # Compute Dice coefficient
-        intersection = (pred_flat * target_flat).sum(dim=1)
-        dice = (2.0 * intersection + self.smooth) / (
-            pred_flat.sum(dim=1) + target_flat.sum(dim=1) + self.smooth
-        )
+        # Flatten tensors
+        predictions = predictions.view(predictions.size(0), -1)
+        targets = targets.view(targets.size(0), -1)
         
-        # Return Dice loss
+        # Calculate intersection and union
+        intersection = (predictions * targets).sum(dim=1)
+        union = predictions.sum(dim=1) + targets.sum(dim=1)
+        
+        # Calculate dice coefficient
+        dice = (2.0 * intersection + self.smooth) / (union + self.smooth)
+        
+        # Return negative dice as loss
         return 1.0 - dice.mean()
 
 
 class FocalLoss(nn.Module):
-    """Focal loss for handling class imbalance."""
+    """Focal loss for addressing class imbalance."""
     
-    def __init__(self, alpha: float = 1.0, gamma: float = 2.0, reduction: str = 'mean'):
+    def __init__(self, alpha: float = 0.25, gamma: float = 2.0, reduction: str = 'mean'):
         super().__init__()
         self.alpha = alpha
         self.gamma = gamma
         self.reduction = reduction
     
-    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def forward(self, predictions: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            pred: Predicted logits (B, 1, H, W)
-            target: Ground truth masks (B, 1, H, W)
+            predictions: [B, C, H, W] or [B, 1, H, W]
+            targets: [B, 1, H, W] or [B, H, W]
         """
-        # Convert to probabilities
-        pred_prob = torch.sigmoid(pred)
+        if predictions.dim() == 4 and predictions.size(1) > 1:
+            ce_loss = F.cross_entropy(predictions, targets.squeeze(1).long(), reduction='none')
+            pt = torch.exp(-ce_loss)
+        else:
+            predictions = torch.sigmoid(predictions)
+            if targets.dim() == 3:
+                targets = targets.unsqueeze(1)
+            
+            ce_loss = F.binary_cross_entropy(predictions, targets, reduction='none')
+            pt = torch.exp(-ce_loss)
         
-        # Compute focal loss
-        ce_loss = F.binary_cross_entropy_with_logits(pred, target, reduction='none')
-        pt = torch.where(target == 1, pred_prob, 1 - pred_prob)
         focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
         
         if self.reduction == 'mean':
@@ -70,254 +82,165 @@ class FocalLoss(nn.Module):
 
 
 class TverskyLoss(nn.Module):
-    """Tversky loss for handling class imbalance in segmentation."""
+    """Tversky loss for handling class imbalance."""
     
-    def __init__(self, alpha: float = 0.3, beta: float = 0.7, smooth: float = 1e-6):
+    def __init__(self, alpha: float = 0.3, beta: float = 0.7, smooth: float = 1.0):
         super().__init__()
-        self.alpha = alpha  # Weight for false positives
-        self.beta = beta    # Weight for false negatives
+        self.alpha = alpha
+        self.beta = beta
         self.smooth = smooth
     
-    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def forward(self, predictions: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            pred: Predicted masks (B, 1, H, W)
-            target: Ground truth masks (B, 1, H, W)
+            predictions: [B, C, H, W] or [B, 1, H, W]
+            targets: [B, 1, H, W] or [B, H, W]
         """
-        pred = torch.sigmoid(pred)
+        if predictions.dim() == 4 and predictions.size(1) > 1:
+            predictions = torch.softmax(predictions, dim=1)
+        else:
+            predictions = torch.sigmoid(predictions)
         
-        # Flatten
-        pred_flat = pred.view(pred.size(0), -1)
-        target_flat = target.view(target.size(0), -1)
+        if targets.dim() == 3:
+            targets = targets.unsqueeze(1)
         
-        # True positives, false positives, false negatives
-        tp = (pred_flat * target_flat).sum(dim=1)
-        fp = (pred_flat * (1 - target_flat)).sum(dim=1)
-        fn = ((1 - pred_flat) * target_flat).sum(dim=1)
+        # Flatten tensors
+        predictions = predictions.view(predictions.size(0), -1)
+        targets = targets.view(targets.size(0), -1)
         
-        # Tversky index
+        # Calculate true positives, false positives, and false negatives
+        tp = (predictions * targets).sum(dim=1)
+        fp = ((1 - targets) * predictions).sum(dim=1)
+        fn = (targets * (1 - predictions)).sum(dim=1)
+        
+        # Calculate Tversky index
         tversky = (tp + self.smooth) / (tp + self.alpha * fp + self.beta * fn + self.smooth)
         
+        # Return negative Tversky as loss
         return 1.0 - tversky.mean()
 
 
 class ComboLoss(nn.Module):
     """Combination of multiple loss functions."""
     
-    def __init__(
-        self,
-        dice_weight: float = 0.5,
-        focal_weight: float = 0.3,
-        tversky_weight: float = 0.2,
-        focal_alpha: float = 1.0,
-        focal_gamma: float = 2.0,
-        tversky_alpha: float = 0.3,
-        tversky_beta: float = 0.7
-    ):
+    def __init__(self, config: Dict):
         super().__init__()
-        self.dice_weight = dice_weight
-        self.focal_weight = focal_weight
-        self.tversky_weight = tversky_weight
+        self.weights = config['weights']
         
-        self.dice_loss = DiceLoss()
-        self.focal_loss = FocalLoss(alpha=focal_alpha, gamma=focal_gamma)
-        self.tversky_loss = TverskyLoss(alpha=tversky_alpha, beta=tversky_beta)
+        # Initialize individual loss functions
+        self.dice_loss = DiceLoss(**config['dice'])
+        self.focal_loss = FocalLoss(**config['focal'])
+        self.tversky_loss = TverskyLoss(**config['tversky'])
     
-    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def forward(self, predictions: torch.Tensor, targets: torch.Tensor) -> Dict[str, torch.Tensor]:
         """
         Args:
-            pred: Predicted masks (B, 1, H, W)
-            target: Ground truth masks (B, 1, H, W)
+            predictions: [B, C, H, W] or [B, 1, H, W]
+            targets: [B, 1, H, W] or [B, H, W]
+        
+        Returns:
+            Dictionary with individual losses and total loss
         """
-        dice_loss = self.dice_loss(pred, target)
-        focal_loss = self.focal_loss(pred, target)
-        tversky_loss = self.tversky_loss(pred, target)
+        dice_loss = self.dice_loss(predictions, targets)
+        focal_loss = self.focal_loss(predictions, targets)
+        tversky_loss = self.tversky_loss(predictions, targets)
         
         total_loss = (
-            self.dice_weight * dice_loss +
-            self.focal_weight * focal_loss +
-            self.tversky_weight * tversky_loss
+            self.weights['dice'] * dice_loss +
+            self.weights['focal'] * focal_loss +
+            self.weights['tversky'] * tversky_loss
         )
         
         return {
-            'dice_loss': dice_loss,
-            'focal_loss': focal_loss,
-            'tversky_loss': tversky_loss,
-            'total_loss': total_loss
+            'dice': dice_loss,
+            'focal': focal_loss,
+            'tversky': tversky_loss,
+            'total': total_loss
         }
 
 
 class SegmentationLoss(nn.Module):
-    """Main loss function for MedImageParse3D fine-tuning."""
+    """Complete segmentation loss including auxiliary losses."""
     
     def __init__(self, config: Dict):
         super().__init__()
         self.config = config
         
-        # Segmentation loss
-        if config['segmentation']['type'] == 'combo':
-            self.seg_loss = ComboLoss(
-                dice_weight=config['segmentation']['dice_weight'],
-                focal_weight=config['segmentation']['focal_weight'],
-                tversky_weight=config['segmentation']['tversky_weight'],
-                focal_alpha=config['segmentation']['focal_alpha'],
-                focal_gamma=config['segmentation']['focal_gamma'],
-                tversky_alpha=config['segmentation']['tversky_alpha'],
-                tversky_beta=config['segmentation']['tversky_beta']
-            )
-        elif config['segmentation']['type'] == 'dice':
-            self.seg_loss = DiceLoss()
-        elif config['segmentation']['type'] == 'focal':
-            self.seg_loss = FocalLoss(
-                alpha=config['segmentation']['focal_alpha'],
-                gamma=config['segmentation']['focal_gamma']
-            )
-        else:
-            raise ValueError(f"Unknown segmentation loss: {config['segmentation']['type']}")
+        # Main segmentation loss
+        self.segmentation_loss = ComboLoss(config['segmentation_loss'])
         
         # Object existence loss
         self.object_existence_loss = nn.BCELoss()
+        self.object_existence_weight = config['object_existence_loss']['weight']
         
-        # Bone classification loss (if used)
-        self.bone_classification_loss = nn.CrossEntropyLoss()
-        
-        # Loss weights
-        self.seg_weight = config['weights']['segmentation']
-        self.existence_weight = config['weights']['object_existence']
-        self.classification_weight = config['weights'].get('bone_classification', 0.0)
-        
-        # Bone class mapping for text prompts
-        self.bone_class_map = {
-            'femur_left': 0, 'femur_right': 1, 'hip_left': 2, 'hip_right': 3,
-            'sacrum': 4, 'humerus_left': 5, 'humerus_right': 6, 'scapula_left': 7,
-            'scapula_right': 8, 'clavicula_left': 9, 'clavicula_right': 10,
-            'patella_left': 11, 'patella_right': 12, 'tibia_left': 13, 'tibia_right': 14,
-            'fibula_left': 15, 'fibula_right': 16
-        }
+        # Bone classification loss
+        self.bone_classification_loss = nn.CrossEntropyLoss(
+            label_smoothing=config['bone_classification_loss']['label_smoothing']
+        )
+        self.bone_classification_weight = config['bone_classification_loss']['weight']
     
-    def forward(self, outputs: Dict, targets: Dict) -> Dict[str, torch.Tensor]:
+    def forward(self, outputs: Dict, batch: Dict) -> Dict[str, torch.Tensor]:
         """
-        Compute total loss for training.
-        
         Args:
             outputs: Model outputs dictionary
-            targets: Target dictionary containing masks and metadata
+            batch: Batch dictionary with ground truth
+        
+        Returns:
+            Dictionary with all loss components
         """
         predictions = outputs['predictions']
         
-        # Segmentation loss
-        pred_masks = predictions['pred_gmasks']
-        gt_masks = targets['mask']
-        
-        if isinstance(self.seg_loss, ComboLoss):
-            seg_loss_dict = self.seg_loss(pred_masks, gt_masks)
-            seg_loss = seg_loss_dict['total_loss']
-        else:
-            seg_loss = self.seg_loss(pred_masks, gt_masks)
-            seg_loss_dict = {'segmentation_loss': seg_loss}
+        # Main segmentation loss
+        seg_losses = self.segmentation_loss(
+            predictions['pred_gmasks'],
+            batch['mask']
+        )
         
         # Object existence loss
-        pred_existence = predictions['object_existence']
+        object_existence_loss = self.object_existence_loss(
+            predictions['object_existence'],
+            (batch['mask'].sum(dim=[1, 2, 3]) > 0).float()
+        )
         
-        # Generate object existence targets based on mask content
-        gt_existence = (gt_masks.sum(dim=[1, 2, 3]) > 0).float()
-        existence_loss = self.object_existence_loss(pred_existence, gt_existence)
-        
-        # Bone classification loss (if applicable)
-        classification_loss = torch.tensor(0.0, device=pred_masks.device)
-        if self.classification_weight > 0 and predictions.get('bone_logits') is not None:
-            # Extract bone class from text prompts
-            text_prompts = targets['text']
-            class_targets = []
-            
-            for prompt in text_prompts:
-                # Extract bone name from prompt (format: "segment the {bone_name}")
-                bone_name = self._extract_bone_name(prompt)
-                class_id = self.bone_class_map.get(bone_name, 0)  # Default to 0 if not found
-                class_targets.append(class_id)
-            
-            class_targets = torch.tensor(class_targets, device=pred_masks.device)
-            bone_logits = predictions['bone_logits']
-            classification_loss = self.bone_classification_loss(bone_logits, class_targets)
+        # Bone classification loss (if available)
+        bone_classification_loss = torch.tensor(0.0, device=predictions['pred_gmasks'].device)
+        if 'bone_logits' in predictions and predictions['bone_logits'] is not None:
+            # Create bone class labels from text prompts
+            bone_labels = self._create_bone_labels(batch['text'], predictions['pred_gmasks'].device)
+            bone_classification_loss = self.bone_classification_loss(
+                predictions['bone_logits'],
+                bone_labels
+            )
         
         # Total loss
         total_loss = (
-            self.seg_weight * seg_loss +
-            self.existence_weight * existence_loss +
-            self.classification_weight * classification_loss
+            seg_losses['total'] +
+            self.object_existence_weight * object_existence_loss +
+            self.bone_classification_weight * bone_classification_loss
         )
         
-        loss_dict = {
-            'total_loss': total_loss,
-            'segmentation_loss': seg_loss,
-            'object_existence_loss': existence_loss,
-            'bone_classification_loss': classification_loss
-        }
-        
-        # Add individual segmentation losses if using combo loss
-        if isinstance(self.seg_loss, ComboLoss):
-            for key, value in seg_loss_dict.items():
-                if key != 'total_loss':
-                    loss_dict[f"seg_{key}"] = value
-        
-        return loss_dict
-
-    def _extract_bone_name(self, prompt: str) -> str:
-        """
-        Extract bone name from text prompt.
-        
-        Args:
-            prompt: Text prompt (e.g., "segment the femur_left")
-            
-        Returns:
-            Bone name (e.g., "femur_left")
-        """
-        # Remove common prefixes and suffixes
-        prompt = prompt.lower().strip()
-        
-        # Handle different prompt formats
-        if "segment the " in prompt:
-            bone_name = prompt.replace("segment the ", "")
-        elif "segment " in prompt:
-            bone_name = prompt.replace("segment ", "")
-        elif "find the " in prompt:
-            bone_name = prompt.replace("find the ", "")
-        elif "detect " in prompt:
-            bone_name = prompt.replace("detect ", "")
-        else:
-            # Fallback: assume the last word is the bone name
-            bone_name = prompt.split()[-1]
-        
-        # Clean up the bone name
-        bone_name = bone_name.strip().replace(" ", "_")
-        
-        return bone_name
-
-
-class ValidationLoss(nn.Module):
-    """Simplified loss for validation (without training-specific components)."""
-    
-    def __init__(self):
-        super().__init__()
-        self.dice_loss = DiceLoss()
-        self.bce_loss = nn.BCELoss()
-    
-    def forward(self, outputs: Dict, targets: Dict) -> Dict[str, torch.Tensor]:
-        """Compute validation losses."""
-        predictions = outputs['predictions']
-        
-        # Segmentation loss
-        pred_masks = predictions['pred_gmasks']
-        gt_masks = targets['mask']
-        dice_loss = self.dice_loss(pred_masks, gt_masks)
-        
-        # Object existence loss
-        pred_existence = predictions['object_existence']
-        gt_existence = (gt_masks.sum(dim=[1, 2, 3]) > 0).float()
-        existence_loss = self.bce_loss(pred_existence, gt_existence)
-        
         return {
-            'dice_loss': dice_loss,
-            'existence_loss': existence_loss,
-            'total_loss': dice_loss + existence_loss
+            'total': total_loss,
+            'segmentation': seg_losses['total'],
+            'dice': seg_losses['dice'],
+            'focal': seg_losses['focal'],
+            'tversky': seg_losses['tversky'],
+            'object_existence': object_existence_loss,
+            'bone_classification': bone_classification_loss
         }
+    
+    def _create_bone_labels(self, text_prompts: List[str], device: torch.device) -> torch.Tensor:
+        """Create bone class labels from text prompts."""
+        bone_classes = {
+            "femur left": 0, "femur right": 1, "tibia left": 2, "tibia right": 3,
+            "patella left": 4, "patella right": 5, "humerus left": 6, "humerus right": 7,
+            "scapula left": 8, "scapula right": 9, "clavicula left": 10, "clavicula right": 11,
+            "hip left": 12, "hip right": 13, "sacrum": 14
+        }
+        
+        labels = []
+        for text in text_prompts:
+            label = bone_classes.get(text.lower(), 0)  # Default to 0 if not found
+            labels.append(label)
+        
+        return torch.tensor(labels, device=device, dtype=torch.long)

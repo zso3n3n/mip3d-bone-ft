@@ -24,5 +24,5 @@ az ml job create \
     --workspace-name ${WORKSPACE_NAME} \
     --name ${JOB_NAME} \
     --set compute=${AZUREML_GPU_CLUSTER} \
-    --set outputs.model_output.path="azureml://datastores/${AZUREML_DATASTORE}/paths/${JOB_NAME}/model" \
+    --set outputs.output_dir.path="azureml://datastores/${AZUREML_DATASTORE}/paths/${JOB_NAME}" \
     --set environment_variables.AZUREML_JOB_NAME="${JOB_NAME}"

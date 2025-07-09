@@ -1,74 +1,182 @@
-# Training configuration for MedImageParse3D bone segmentation fine-tuning
+# MedImageParse3D Bone Segmentation Fine-tuning Configuration
 
-# Model configuration
-model:
-  num_bone_classes: 17 
-  freeze_components: ['backbone']  # ['backbone', 'text_encoder', 'pixel_decoder']
-  pretrained_checkpoint: null  # Will be provided via command line
-
-# Dataset configuration
-dataset:
-  data_path: null  # Will be provided via command line
-  image_size: 512  
-  slice_sampling: "random"  # ['random', 'center', 'all']
-  num_slices_per_volume: 128 
-  modality: "CT" 
-  val_split: 0.2 
-  seed: 123
-
-# Training configuration
 training:
-  max_epochs: 1
-  batch_size: 2  # Per GPU batch size
-  gradient_accumulation_steps: 8  # To maintain effective batch size
-  num_workers: 4  # Increased for better data loading throughput
-  max_grad_norm: 1.0 
-  save_every: 5  # Save checkpoint every N epochs
-  checkpoint_dir: null  # Will be provided via command line
-
-# Optimizer configuration
-optimizer:
-  type: "adamw"
+  # Distributed training settings
+  distributed: true
+  world_size: 8  # 2 nodes × 4 GPUs each
+  mixed_precision: true
+  gradient_checkpointing: true
+  
+  # Training hyperparameters
+  batch_size: 2  # Per GPU
+  accumulate_grad_batches: 4  # Effective batch size = 2 * 8 * 4 = 64
+  max_epochs: 3
+  warmup_epochs: 1
+  
+  # Learning rates for different components
   learning_rates:
     backbone: 1e-5
     head: 1e-4
-    text_encoder: 5e-6
+    text_encoder: 5e-5
     new_components: 1e-3
-  weight_decay: 0.01
-  betas: [0.9, 0.999]
-
-# Learning rate scheduler
-scheduler:
-  type: "cosine"
-  min_lr: 1e-7
-  step_per_batch: false
-
-# Loss configuration
-loss:
-  weights:
-    segmentation: 1.0
-    object_existence: 0.1
-    bone_classification: 0.1  # Weight for bone classification loss (0.0 to disable)
   
-  # Note: Only parameters for the selected 'type' are used
-  segmentation:
-    type: "combo"  # 'combo', 'dice', 'focal', 'tversky'
-    dice_weight: 0.5
-    focal_weight: 0.3
-    tversky_weight: 0.2
-    focal_alpha: 1.0
-    focal_gamma: 2.0
-    tversky_alpha: 0.3  # Weight for false positives
-    tversky_beta: 0.7   # Weight for false negatives
+  # Optimizer settings
+  optimizer:
+    type: "AdamW"
+    weight_decay: 0.01
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1e-8
+  
+  # Scheduler settings
+  scheduler:
+    type: "cosine"
+    min_lr: 1e-6
+    warmup_steps: 1000
+  
+  # Checkpointing
+  checkpoint_dir: ""  # Will be overridden by CLI
+  save_every_n_epochs: 5
+  save_top_k: 3
+  monitor_metric: "val_dice"
+  
+  # Logging
+  log_every_n_steps: 50
+  eval_every_n_epochs: 1
 
-# Multi-GPU configuration (for FSDP)
-distributed:
-  backend: "nccl"
-  find_unused_parameters: false
+model:
+  backbone:
+    type: "d2focal"
+    pretrain_img_size: 224
+    patch_size: 4
+    embed_dim: 192
+    in_chans: 3
+    depths: [2, 2, 18, 2]
+    focal_levels: [4, 4, 4, 4]
+    focal_windows: [3, 3, 3, 3]
+    drop_rate: 0.0
+    drop_path_rate: 0.3
+    mlp_ratio: 4.0
+    patch_norm: true
+    use_conv_embed: true
+    use_checkpoint: false
+    out_indices: [0, 1, 2, 3]
+    scaling_modulator: true
+    use_layerscale: true
+    out_features: ["res2", "res3", "res4", "res5"]
+    use_postln: true
+    use_postln_in_modulation: false
+  
+  sem_seg_head:
+    type: "maskformer_head"
+    pixel_decoder:
+      type: "transformer_encoder_fpn"
+    predictor:
+      type: "seem_decoder_3D"
+  
+  num_bone_classes: 15
+  freeze_components: ["backbone"]  # [backbone, head, text_encoder, pixel_decoder, predictor, all]
+  convolute_outputs: true
+  out_channels_1: 10
 
-# Data augmentation (applied in dataset)
-augmentation:
-  rotation_range: 15      # Degrees
-  scale_range: [0.9, 1.1] # Scale factor range
-  intensity_range: [0.8, 1.2]  # Intensity multiplication range
-  elastic_deformation: false
+dataset:
+  data_path: ""  # Will be overridden by CLI
+  image_size: 512
+  slice_thickness: 1
+  intensity_clip_percentiles: [0.5, 99.5]
+  augmentation:
+    rotation_range: 10
+    scaling_range: [0.9, 1.1]
+    intensity_range: [0.9, 1.1]
+    elastic_deformation: true
+    flip_probability: 0.5
+  
+  # Bone class definitions
+  bone_classes:
+    knee: ["femur_left", "femur_right", "tibia_left", "tibia_right", "patella_left", "patella_right"]
+    shoulder: ["humerus_left", "humerus_right", "scapula_left", "scapula_right", "clavicula_left", "clavicula_right"]
+    hip: ["femur_left", "femur_right", "hip_left", "hip_right", "sacrum"]
+  
+  # Text prompts for each bone class
+  text_prompts:
+    femur_left: "femur left"
+    femur_right: "femur right"
+    tibia_left: "tibia left"
+    tibia_right: "tibia right"
+    patella_left: "patella left"
+    patella_right: "patella right"
+    humerus_left: "humerus left"
+    humerus_right: "humerus right"
+    scapula_left: "scapula left"
+    scapula_right: "scapula right"
+    clavicula_left: "clavicula left"
+    clavicula_right: "clavicula right"
+    hip_left: "hip left"
+    hip_right: "hip right"
+    sacrum: "sacrum"
+
+loss:
+  # Combo loss configuration
+  segmentation_loss:
+    type: "combo"
+    weights:
+      dice: 0.5
+      focal: 0.3
+      tversky: 0.2
+    
+    # Dice loss settings
+    dice:
+      smooth: 1.0
+      include_background: false
+    
+    # Focal loss settings
+    focal:
+      alpha: 0.25
+      gamma: 2.0
+      reduction: "mean"
+    
+    # Tversky loss settings
+    tversky:
+      alpha: 0.3
+      beta: 0.7
+      smooth: 1.0
+  
+  # Object existence loss
+  object_existence_loss:
+    type: "bce"
+    weight: 0.1
+  
+  # Bone classification loss
+  bone_classification_loss:
+    type: "cross_entropy"
+    weight: 0.05
+    label_smoothing: 0.1
+
+evaluation:
+  metrics:
+    - "dice"
+    - "iou"
+    - "sensitivity"
+    - "specificity"
+    - "hausdorff_distance"
+  
+  # Evaluation settings
+  save_predictions: true
+  save_visualizations: true
+  num_visualization_samples: 10
+
+data_loading:
+  num_workers: 4
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+
+# FSDP Configuration
+fsdp:
+  min_num_params: 1e8  # 100M parameters
+  mixed_precision: true
+  cpu_offload: false
+  activation_checkpointing: true
+  backward_prefetch: "backward_post"
+  forward_prefetch: false
+  limit_all_gathers: true

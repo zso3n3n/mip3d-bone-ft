@@ -1,66 +1,50 @@
 $schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
-
 type: command
-experiment_name: "MedImageParse3d-Bone-Finetune"
-description: "Multi-node FSDP fine-tuning of MedImageParse3D for knee, shoulder, hip bone segmentation"
-
-code: .
-
-environment_variables:
-  PYTHONPATH: "${AZUREML_CR_CONTEXT_DIR}/src/finetune:$PYTHONPATH"
-  HYDRA_FULL_ERROR: "1"
-  
-  # NCCL Configuration for multi-node training
-  NCCL_DEBUG: "INFO"
-  NCCL_TIMEOUT: "3600"
-  NCCL_HEARTBEAT_TIMEOUT_SEC: "300"
-  NCCL_P2P_DISABLE: "1"
-  NCCL_IB_DISABLE: "1"
-  NCCL_NET_GDR_DISABLE: "1"
-  NCCL_NET: "Socket"
-  NCCL_SOCKET_NTHREADS: "1"
-  NCCL_NSOCKS_PERTHREAD: "1"
-  NCCL_BUFFSIZE: "2097152"
-  
-  # CUDA and PyTorch settings
-  CUDA_VISIBLE_DEVICES: "0,1,2,3"
-  PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:512"
-  
-  # Additional stability settings
-  OMP_NUM_THREADS: "1"
-  MKL_NUM_THREADS: "1"
-
-command: >
-  python train.py
-  --config ${{inputs.config_file}}
-  --checkpoint ${{inputs.model_checkpoint}}
-  --data_path ${{inputs.totalseg_data}}
-  --output_dir ${{outputs.model_output}}
-  --run_name $AZUREML_JOB_NAME
+experiment_name: MedImageParse3d-Bone-Finetune
+description: |
+  Fine-tune MedImageParse3D model for multi-class bone segmentation using TotalSegmentator KSH dataset.
+  Targets 15 bone classes across knee, shoulder, and hip joints with text-guided segmentation.
 
 inputs:
-  totalseg_data:
+  data:
     type: uri_folder
     path: azureml:totalseg-ksh@latest
-  model_checkpoint:
+  checkpoint:
     type: uri_file  
     path: azureml:mip3d-base-checkpoint@latest
-  config_file:
+  config_path:
     type: uri_file
     path: ./config.yaml
 
 outputs:
-  model_output:
+  output_dir:
     type: uri_folder
     path: dynamic
+
+code: ./
+
+command: >
+  python train.py
+  --config ${{inputs.config_path}}
+  --data_path ${{inputs.data}}
+  --checkpoint ${{inputs.checkpoint}}
+  --output_dir ${{outputs.output_dir}}
+
+environment_variables:
+  NCCL_DEBUG: "WARN"  # Change from INFO to reduce noise
+  NCCL_TREE_THRESHOLD: "0"
+  NCCL_IB_DISABLE: "1"
+  PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:128,garbage_collection_threshold:0.6"
+  OMP_NUM_THREADS: "4"
+  CUDA_LAUNCH_BLOCKING: "0"  # For debugging, set to 1
 
 compute: dynamic
 environment: azureml:medimageparse3d-finetune@latest
 
+resources:
+  instance_count: 2
+  instance_type: Standard_NC96ads_A100_v4
+
 distribution:
   type: pytorch
   process_count_per_instance: 4
-
-resources:
-  instance_count: 2
-  instance_type: Standard_NC24ads_A100_v4
