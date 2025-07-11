@@ -7,6 +7,7 @@ eliminating the need for torchvision which caused PIL/libtiff dependency issues.
 
 import os
 import glob
+import logging
 import numpy as np
 import torch
 import nibabel as nib
@@ -106,10 +107,10 @@ class TotalSegKSHDataset(Dataset):
         augmentation: Optional[Dict] = None,
         bone_classes: Optional[Dict] = None,
         text_prompts: Optional[Dict] = None,
-        train_split: float = 0.8,
-        val_split: float = 0.1,
-        test_split: float = 0.1,
-        seed: int = 42
+        train_split: float = 0.8,     # Will be overridden by config
+        val_split: float = 0.1,       # Will be overridden by config
+        test_split: float = 0.1,      # Will be overridden by config
+        seed: int = 42                # Will be overridden by config
     ):
         """
         Args:
@@ -121,10 +122,10 @@ class TotalSegKSHDataset(Dataset):
             augmentation: Data augmentation parameters
             bone_classes: Bone class definitions
             text_prompts: Text prompts for each bone class
-            train_split: Training split ratio
-            val_split: Validation split ratio
-            test_split: Test split ratio
-            seed: Random seed for reproducible splits
+            train_split: Training split ratio (from config.yaml)
+            val_split: Validation split ratio (from config.yaml)
+            test_split: Test split ratio (from config.yaml)
+            seed: Random seed for reproducible splits (from config.yaml)
         """
         self.data_path = data_path
         self.split = split
@@ -142,15 +143,24 @@ class TotalSegKSHDataset(Dataset):
         random.seed(seed)
         np.random.seed(seed)
         
+        # Validate split percentages
+        split_sum = train_split + val_split + test_split
+        if abs(split_sum - 1.0) > 1e-6:
+            raise ValueError(f"Split percentages must sum to 1.0, got {split_sum:.6f}")
+        
+        if train_split <= 0 or val_split <= 0:
+            raise ValueError("Train and validation splits must be > 0")
+        
+        if test_split < 0:
+            raise ValueError("Test split must be >= 0")
+                
         # Load and split data
         self.samples = self._load_samples()
         self._split_data(train_split, val_split, test_split)
         
         # Create augmentation transforms
         self._setup_augmentations()
-        
-        print(f"Loaded {len(self.samples)} samples for {split} split")
-    
+            
     def _load_samples(self) -> List[Dict]:
         """Load all image-mask pairs from the dataset."""
         samples = []
@@ -205,7 +215,7 @@ class TotalSegKSHDataset(Dataset):
             if subject_id not in subject_samples:
                 subject_samples[subject_id] = []
             subject_samples[subject_id].append(sample)
-        
+                
         # Split subjects
         subjects = list(subject_samples.keys())
         random.shuffle(subjects)
@@ -215,8 +225,13 @@ class TotalSegKSHDataset(Dataset):
         
         train_subjects = subjects[:n_train]
         val_subjects = subjects[n_train:n_train + n_val]
-        test_subjects = subjects[n_train + n_val:]
         
+        # Only create test split if test_split > 0
+        if test_split > 0.0:
+            test_subjects = subjects[n_train + n_val:]
+        else:
+            test_subjects = []
+                
         # Filter samples based on split
         if self.split == 'train':
             target_subjects = train_subjects
@@ -388,12 +403,12 @@ def create_dataloaders(
     rank: int = 0
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
     """Create train, validation, and test dataloaders."""
-    
+
     # Extract dataset config and remove data_path to avoid conflicts
     dataset_config = config['dataset'].copy()
     dataset_config.pop('data_path', None)  # Remove data_path from config to avoid conflict
     
-    # Create datasets
+    # Create train and val datasets
     train_dataset = TotalSegKSHDataset(
         data_path=data_path,
         split='train',
@@ -406,11 +421,21 @@ def create_dataloaders(
         **dataset_config
     )
     
-    test_dataset = TotalSegKSHDataset(
-        data_path=data_path,
-        split='test',
-        **dataset_config
-    )
+    # Only create test dataset if test_split > 0
+    test_split = dataset_config.get('test_split', 0.0)
+    if test_split > 0.0:
+        test_dataset = TotalSegKSHDataset(
+            data_path=data_path,
+            split='test',
+            **dataset_config
+        )
+    else:
+        # Create empty test dataset for consistency
+        test_dataset = TotalSegKSHDataset(
+            data_path=data_path,
+            split='test',
+            **dataset_config
+        )
     
     # Create samplers for distributed training
     train_sampler = None
@@ -421,7 +446,8 @@ def create_dataloaders(
         from torch.utils.data.distributed import DistributedSampler
         train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank)
         val_sampler = DistributedSampler(val_dataset, num_replicas=world_size, rank=rank)
-        test_sampler = DistributedSampler(test_dataset, num_replicas=world_size, rank=rank)
+        if len(test_dataset) > 0:  # Only create test sampler if there are test samples
+            test_sampler = DistributedSampler(test_dataset, num_replicas=world_size, rank=rank)
     
     # Create dataloaders
     train_loader = DataLoader(

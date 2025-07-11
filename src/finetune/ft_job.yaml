@@ -1,9 +1,9 @@
 $schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
 type: command
-experiment_name: MedImageParse3d-Bone-Finetune
+experiment_name: MedImageParse3d-Bone-Finetune-DDP
 description: |
-  Fine-tune MedImageParse3D model for multi-class bone segmentation using TotalSegmentator KSH dataset.
-  Targets 15 bone classes across knee, shoulder, and hip joints with text-guided segmentation.
+  Fine-tune MedImageParse3D model for multi-class bone segmentation using DDP.
+  Targets 15 bone classes with optimized memory management and simplified distributed training.
 
 inputs:
   data:
@@ -31,12 +31,22 @@ command: >
   --output_dir ${{outputs.output_dir}}
 
 environment_variables:
-  NCCL_DEBUG: "WARN"  # Change from INFO to reduce noise
-  NCCL_TREE_THRESHOLD: "0"
-  NCCL_IB_DISABLE: "1"
-  PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:128,garbage_collection_threshold:0.6"
-  OMP_NUM_THREADS: "4"
-  CUDA_LAUNCH_BLOCKING: "0"  # For debugging, set to 1
+  # DDP-optimized environment variables for A100 80GB
+  NCCL_DEBUG: "WARN"
+  NCCL_IB_DISABLE: "1"          # hard-disable IB
+  NCCL_P2P_LEVEL: "SYS"
+  NCCL_SOCKET_IFNAME: "^lo,docker,virbr,vmnet,veth"  # avoid virtual ifs
+  NCCL_NSOCKS_PERTHREAD: "4"
+  NCCL_SOCKET_NTHREADS: "4"
+  PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:512,expandable_segments:True"
+  CUDA_LAUNCH_BLOCKING: "0"
+  TOKENIZERS_PARALLELISM: "false"
+
+  OMP_NUM_THREADS: "16"
+  MKL_NUM_THREADS: "16"
+  
+  PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:512,expandable_segments:True"
+  CUDA_LAUNCH_BLOCKING: "0"
 
 compute: dynamic
 environment: azureml:medimageparse3d-finetune@latest

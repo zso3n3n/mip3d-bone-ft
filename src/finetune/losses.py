@@ -64,11 +64,11 @@ class FocalLoss(nn.Module):
             ce_loss = F.cross_entropy(predictions, targets.squeeze(1).long(), reduction='none')
             pt = torch.exp(-ce_loss)
         else:
-            predictions = torch.sigmoid(predictions)
+            # Remove sigmoid and use binary_cross_entropy_with_logits for autocast safety
             if targets.dim() == 3:
                 targets = targets.unsqueeze(1)
             
-            ce_loss = F.binary_cross_entropy(predictions, targets, reduction='none')
+            ce_loss = F.binary_cross_entropy_with_logits(predictions, targets, reduction='none')
             pt = torch.exp(-ce_loss)
         
         focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
@@ -141,6 +141,16 @@ class ComboLoss(nn.Module):
         Returns:
             Dictionary with individual losses and total loss
         """
+        # Ensure predictions and targets have matching spatial dimensions
+        if predictions.shape[-2:] != targets.shape[-2:]:
+            # Resize predictions to match targets
+            predictions = F.interpolate(
+                predictions, 
+                size=targets.shape[-2:], 
+                mode='bilinear', 
+                align_corners=False
+            )
+        
         dice_loss = self.dice_loss(predictions, targets)
         focal_loss = self.focal_loss(predictions, targets)
         tversky_loss = self.tversky_loss(predictions, targets)
@@ -170,7 +180,7 @@ class SegmentationLoss(nn.Module):
         self.segmentation_loss = ComboLoss(config['segmentation_loss'])
         
         # Object existence loss
-        self.object_existence_loss = nn.BCELoss()
+        self.object_existence_loss = nn.BCEWithLogitsLoss()
         self.object_existence_weight = config['object_existence_loss']['weight']
         
         # Bone classification loss
@@ -199,7 +209,7 @@ class SegmentationLoss(nn.Module):
         # Object existence loss
         object_existence_loss = self.object_existence_loss(
             predictions['object_existence'],
-            (batch['mask'].sum(dim=[1, 2, 3]) > 0).float()
+            (batch['mask'].sum(dim=[1, 2, 3]) > 0).float().unsqueeze(1)  # Shappe: (4,1)
         )
         
         # Bone classification loss (if available)

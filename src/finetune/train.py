@@ -9,26 +9,26 @@ import yaml
 import torch
 import torch.distributed as dist
 import logging
+import mlflow
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict
+
 
 # Add MedImageParse3d to path
 sys.path.append(os.path.join(os.path.dirname(__file__), 'MedImageParse3d'))
 
 from dataset import create_dataloaders
-from model import MedImageParse3DFinetune
-from trainer import FinetuneTrainer
-from losses import SegmentationLoss
-from metrics import SegmentationMetrics
+from model import create_ft_model
+from trainer import Trainer
 
 
-def setup_distributed() -> tuple[int, int, int]:
-    """Setup distributed training environment."""
+def initialize_distributed_backend() -> tuple[int, int, int]:
+    """Initialize distributed backend and return rank information."""
     if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
         rank = int(os.environ['RANK'])
         local_rank = int(os.environ['LOCAL_RANK'])
         
-        # Initialize distributed training
+        # Initialize distributed training backend
         dist.init_process_group(
             backend='nccl',
             init_method='env://'
@@ -37,6 +37,7 @@ def setup_distributed() -> tuple[int, int, int]:
         # Get world_size from torch distributed after initialization
         world_size = dist.get_world_size()
         
+        # Set CUDA device for this process (only backend setup, no model movement)
         torch.cuda.set_device(local_rank)
         return local_rank, world_size, rank
     else:
@@ -50,59 +51,69 @@ def load_config(config_path: str) -> Dict:
         config = yaml.safe_load(f)
     return config
 
-def create_model(config: Dict, checkpoint_path: Optional[str] = None) -> MedImageParse3DFinetune:
-    """Create and initialize the model."""
+def setup_device(local_rank: int) -> torch.device:
+    """Setup device according to availability (device is already set by distributed backend)."""
+    print("CUDA available: ", torch.cuda.is_available(), "Devices available: ", torch.cuda.device_count())
+    
+    if torch.cuda.is_available():
+        device = torch.device(type="cuda", index=local_rank)
+        # Note: torch.cuda.set_device() already called by initialize_distributed_backend()
+    else:
+        device = torch.device("cpu")
+    
+    print("Device: ", device)
+    return device
+
+def validate_config(config: Dict) -> None:
+    """Validate configuration to catch issues early."""
+    required_keys = [
+        'model.num_bone_classes',
+        'model.freeze_components',
+        'dataset.data_path',
+        'training.batch_size',
+        'training.max_epochs'
+    ]
+    
+    for key in required_keys:
+        keys = key.split('.')
+        current = config
+        try:
+            for k in keys:
+                current = current[k]
+        except KeyError:
+            raise ValueError(f"Missing required configuration key: {key}")
+    
+    # Validate specific values
+    if config['model']['num_bone_classes'] <= 0:
+        raise ValueError("num_bone_classes must be positive")
+    
+    if not os.path.exists(config['dataset']['data_path']):
+        raise ValueError(f"Data path does not exist: {config['dataset']['data_path']}")
+    
+def _flatten(d, parent=''):
+    out = {}
+    for k, v in d.items():
+        key = f"{parent}.{k}" if parent else k
+        if isinstance(v, dict):
+            out.update(_flatten(v, key))
+        else:
+            out[key] = v
+    return out
+
+def create_model(config: Dict, checkpoint_path: str):
+    """Create and initialize the refactored fine-tuned model."""
     try:
-        # Correct imports based on the actual module structure
-        from MedImageParse3d.modeling.seem import SEEMModel, MaskFormerHead
-        from MedImageParse3d.modeling.backbone.focal import D2FocalNet
-        from hydra import compose, initialize
+        logging.info("Creating refactored fine-tuned model architecture...")
         
-        # Initialize Hydra configuration with the new API
-        with initialize(version_base=None, config_path="MedImageParse3d/configs"):
-            # Create model configuration
-            cfg = compose(config_name="seem_model")
-            
-            # Create backbone
-            backbone = D2FocalNet(**config['model']['backbone'])
-            
-            # Create pixel decoder and predictor using Hydra configs
-            from hydra.utils import instantiate
-            pixel_decoder = instantiate(cfg.sem_seg_head.pixel_decoder)
-            predictor = instantiate(cfg.sem_seg_head.predictor)
-            
-            # Create MaskFormerHead with proper components
-            sem_seg_head = MaskFormerHead(
-                pixel_decoder=pixel_decoder,
-                predictor=predictor
-            )
-            
-            # Create base model
-            base_model = SEEMModel(
-                backbone=backbone,
-                sem_seg_head=sem_seg_head,
-                convolute_outputs=config['model']['convolute_outputs'],
-                out_channels_1=config['model']['out_channels_1']
-            )
-            
-            # Create fine-tuned model
-            model = MedImageParse3DFinetune(
-                base_model=base_model,
-                num_bone_classes=config['model']['num_bone_classes'],
-                freeze_components=config['model']['freeze_components']
-            )
-            
-            # Load pretrained weights if provided
-            if checkpoint_path:
-                model.load_pretrained_weights(checkpoint_path)
-            
-            return model
-            
+        # Create the new fine-tuned model
+        model = create_ft_model(config, checkpoint_path)
+        
+        logging.info("✅ Fine-tuned model created successfully")
+        return model
+        
     except Exception as e:
-        # Log the error and exit gracefully
         logging.error(f"Failed to create model: {e}")
         logging.error(f"Error type: {type(e).__name__}")
-        logging.error(f"Checkpoint path: {checkpoint_path}")
         logging.error("Model creation failed. Exiting...")
         
         # Re-raise the exception to be handled by the caller
@@ -110,132 +121,146 @@ def create_model(config: Dict, checkpoint_path: Optional[str] = None) -> MedImag
 
 
 def main():
-    """Main training function with MLflow integration."""
+    """Main training function"""
     parser = argparse.ArgumentParser(description="MedImageParse3D Bone Segmentation Fine-tuning")
     parser.add_argument('--config', type=str, required=True, help='Path to config file')
     parser.add_argument('--data_path', type=str, required=True, help='Path to dataset')
     parser.add_argument('--checkpoint', type=str, required=True, help='Path to checkpoint file')
     parser.add_argument('--output_dir', type=str, required=True, help='Output directory')
-    parser.add_argument('--run_name', type=str, help='Run name for MLflow tracking')
-    parser.add_argument('--resume', type=str, help='Path to resume training from')
     
     args = parser.parse_args()
     
-    # Setup distributed training
-    local_rank, world_size, global_rank = setup_distributed()
-    
-    # Load configuration
+    # Load and validate configuration
     config = load_config(args.config)
-    
-    # Create output subdirectories
-    output_dir = Path(args.output_dir)
-    model_dir = output_dir / "model"
-    logs_dir = output_dir / "logs"
-    evaluation_dir = output_dir / "evaluation"
-    
-    # Create directories if they don't exist (only on main process)
-    if local_rank == 0:
-        model_dir.mkdir(parents=True, exist_ok=True)
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        evaluation_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Override config with CLI arguments and directory paths
     config['dataset']['data_path'] = args.data_path
-    config['training']['checkpoint_dir'] = str(model_dir)
-    config['training']['logs_dir'] = str(logs_dir)
-    config['training']['evaluation_dir'] = str(evaluation_dir)
+    validate_config(config)
     
-    # Set up experiment and run names for MLflow
-    config['experiment_name'] = 'mip3d-bone-finetune'
+    # Make scheduler t-max equal max epochs
+    config['training']['scheduler']['T_max'] = config['training']['max_epochs']
+
+    # Setup distributed backend
+    local_rank, world_size, global_rank = initialize_distributed_backend()
+
+    # Setup logging for AzureML with better visibility
+    # Configure root logger to ensure all logs are captured
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
     
-    # Use job name for run name
-    config['run_name'] = os.environ.get('AZUREML_JOB_NAME', 'local-training')
+    # Remove existing handlers to avoid conflicts
+    for handler in root_logger.handlers[:]:
+        root_logger.removeHandler(handler)
     
-    if local_rank == 0:
-        print(f"Starting MLflow-enabled training job: {config['run_name']}")
-        print(f"World size: {world_size}, Local rank: {local_rank}")
-        print(f"Config experiment: {config['experiment_name']}")
-        print(f"Output directories:")
-        print(f"  - Model: {model_dir}")
-        print(f"  - Logs: {logs_dir}")
-        print(f"  - Evaluation: {evaluation_dir}")
+    # Create console handler with formatting
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
+    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    console_handler.setFormatter(formatter)
+    root_logger.addHandler(console_handler)
     
-    # Setup logging with file output
-    log_file = logs_dir / f"training_rank_{local_rank}.log" if local_rank == 0 else None
-    logging.basicConfig(
-        level=logging.INFO if local_rank == 0 else logging.WARNING,
-        format='%(asctime)s - %(levelname)s - %(message)s',
-        handlers=[
-            logging.StreamHandler(),
-            logging.FileHandler(log_file) if log_file else logging.NullHandler()
-        ]
-    )
+    # Ensure all relevant loggers use this configuration
+    logging.getLogger('__main__').setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
+    logging.getLogger('train').setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
     
-    # Create model
+    # Force flush for AzureML
+    sys.stdout.flush()
+    sys.stderr.flush()
+
+    # Log config params with MLFlow
+    for k, v in _flatten(config.get("training", {})).items():
+            mlflow.log_param(k, v)
+    
     try:
+          
+        # Setup device (backend already initialized, just get device reference)
+        device = setup_device(local_rank)
+        
+        # Create output subdirectories
+        output_dir = Path(args.output_dir)
+        model_dir = output_dir / "model"
+        evaluation_dir = output_dir / "evaluation"
+        
+        # Create directories if they don't exist (only on main process)
+        if local_rank == 0:
+            model_dir.mkdir(parents=True, exist_ok=True)
+            evaluation_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Override config with remaining CLI arguments and directory paths
+        config['training']['checkpoint_dir'] = str(model_dir)
+        config['training']['evaluation_dir'] = str(evaluation_dir)
+        
+               
+        # Create model using refactored fine-tuning architecture
+        if local_rank == 0:
+            logging.info("Creating model...")
+        
         model = create_model(config, args.checkpoint)
+        model.to(device)
+        
         if local_rank == 0:
             trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-            print(f"Created model with {trainable_params:,} trainable parameters")
-    except Exception as e:
+            total_params = sum(p.numel() for p in model.parameters())
+            logging.info("✅ Model created successfully!")
+            logging.info(f"Total parameters: {total_params:,}")
+            logging.info(f"Trainable parameters: {trainable_params:,}")
+            logging.info(f"Model moved to device: {device}")
+            logging.info(f"Checkpoint loaded from: {args.checkpoint}")
+        
+        # Create dataloaders
         if local_rank == 0:
-            print(f"Error creating model: {e}")
-        raise
-    
-    # Create dataloaders
-    try:
+            logging.info(f"Creating dataloaders with split configuration: train={config['dataset']['train_split']:.1%}, val={config['dataset']['val_split']:.1%}, test={config['dataset']['test_split']:.1%}")
+        
         train_loader, val_loader, test_loader = create_dataloaders(
             data_path=config['dataset']['data_path'],
             config=config,
             world_size=world_size,
             rank=global_rank
         )
+        
         if local_rank == 0:
-            print(f"Created dataloaders: Train={len(train_loader)}, Val={len(val_loader)}")
-    except Exception as e:
-        if local_rank == 0:
-            print(f"Error creating dataloaders: {e}")
-        raise
-    
-    # Create trainer with MLflow integration
-    try:
-        trainer = FinetuneTrainer(
+            train_samples = len(train_loader.dataset) if hasattr(train_loader.dataset, '__len__') else 'Unknown'
+            val_samples = len(val_loader.dataset) if hasattr(val_loader.dataset, '__len__') else 'Unknown'
+            test_samples = len(test_loader.dataset) if hasattr(test_loader.dataset, '__len__') else 'Unknown'
+            logging.info("Dataloaders created successfully:")
+            logging.info(f"\nTrain: {len(train_loader)} batches, {train_samples} samples\nVal: {len(val_loader)} batches, {val_samples} samples\nTest: {len(test_loader)} batches, {test_samples} samples")
+            logging.info(f"Batch size: {config['training']['batch_size']}")
+        
+        # Create trainer (no checkpoint loading needed - weights loaded during model creation)
+        trainer = Trainer(
             model=model,
-            train_dataset=train_loader.dataset,
-            val_dataset=val_loader.dataset,
+            train_dataloader=train_loader,
+            val_dataloader=val_loader,
             config=config,
             local_rank=local_rank,
-            world_size=world_size
-        )
+            world_size=world_size,
+        )      
+        
+        # Start training
         if local_rank == 0:
-            print("Created trainer with MLflow integration")
+            logging.info("Starting training...")
+        
+        trainer.train(config['training']['max_epochs'])
+        
+        if local_rank == 0:
+            logging.info("Training completed successfully!")
+            
     except Exception as e:
         if local_rank == 0:
-            print(f"Error creating trainer: {e}")
-        raise
-    
-    # Resume training if specified
-    if args.resume:
-        trainer.load_checkpoint(args.resume)
-        if local_rank == 0:
-            print(f"Resumed training from {args.resume}")
-    
-    # Start training
-    try:
-        if local_rank == 0:
-            print("Starting training...")
-        trainer.train()
-        if local_rank == 0:
-            print("Training completed successfully!")
-            print("Check AzureML Studio for MLflow experiment tracking and visualizations")
-    except Exception as e:
-        if local_rank == 0:
-            print(f"Training failed: {e}")
+            logging.error(f"Training failed: {e}", exc_info=True)
         raise
     finally:
+        # Cleanup Hydra (like the base model does)
+        try:
+            from hydra.core.global_hydra import GlobalHydra
+            GlobalHydra.instance().clear()
+        except:
+            pass
+        
         # Cleanup distributed training
         if world_size > 1:
-            dist.destroy_process_group()
+            try:
+                dist.destroy_process_group()
+            except:
+                pass
 
 
 if __name__ == "__main__":

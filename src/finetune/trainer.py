@@ -1,55 +1,66 @@
 """
-Trainer for MedImageParse3D bone segmentation fine-tuning.
+Fine-tuning trainer for MedImageParse3D bone segmentation model.
+Supports distributed training, MLflow logging
 """
 
-import os
+import logging
+import time
 import torch
+import torch.nn as nn
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp.fully_sharded_data_parallel import CPUOffload, BackwardPrefetch
-from torch.distributed.fsdp.wrap import size_based_auto_wrap_policy
-import torch.nn.functional as F
+from torch.utils.data import DataLoader
 from torch.cuda.amp import GradScaler, autocast
-from torch.utils.data import DataLoader, Dataset
-from typing import Dict
-import logging
 from pathlib import Path
-import json
-from tqdm import tqdm
+from typing import Dict, Any
 import mlflow
+from collections import defaultdict
 
 from losses import SegmentationLoss
 from metrics import SegmentationMetrics
-from model import MedImageParse3DFinetune
 
 
-class FinetuneTrainer:
-    """Trainer for MedImageParse3D bone segmentation fine-tuning."""
+class Trainer:
+    """
+    Trainer for fine-tuning MedImageParse3D model with distributed training support.
+    
+    Key features:
+    - Distributed Data Parallel (DDP) training
+    - Mixed precision training
+    - MLflow experiment tracking
+    - Component-wise optimizer with different learning rates
+    - Robust checkpointing and recovery
+    """
     
     def __init__(
         self,
-        model: MedImageParse3DFinetune,
-        train_dataset: Dataset,
-        val_dataset: Dataset,
-        config: Dict,
+        model: nn.Module,
+        train_dataloader: DataLoader,
+        val_dataloader: DataLoader,
+        config: Dict[str, Any],
         local_rank: int = 0,
         world_size: int = 1
     ):
         """
+        Initialize trainer.
+        
         Args:
-            model: Fine-tuned MedImageParse3D model
-            train_dataset: Training dataset
-            val_dataset: Validation dataset
+            model: The fine-tuned model (weights should already be loaded)
+            train_dataloader: Training data loader
+            val_dataloader: Validation data loader  
             config: Training configuration
             local_rank: Local rank for distributed training
             world_size: Total number of processes
         """
         self.model = model
-        self.train_dataset = train_dataset
-        self.val_dataset = val_dataset
+        self.train_dataloader = train_dataloader
+        self.val_dataloader = val_dataloader
         self.config = config
         self.local_rank = local_rank
+
+        # Use simplified logging
+        self.logger = logging.getLogger()
+
         # Use torch.distributed.get_world_size() if available, otherwise fallback to parameter
         if dist.is_initialized():
             self.world_size = dist.get_world_size()
@@ -62,431 +73,378 @@ class FinetuneTrainer:
         self.global_step = 0
         self.best_metric = 0.0
         
-        # Setup distributed training
-        self._setup_distributed()
+        # Setup DDP for distributed training
+        if self.local_rank == 0:
+            self.logger.info("Setting up DDP for distributed training")
+        self._setup_ddp()
+        if self.local_rank == 0:
+            self.logger.info("DDP setup completed")
         
         # Setup loss and metrics
+        if self.local_rank == 0:
+            self.logger.info("Setting up loss function and metrics")
         self.loss_fn = SegmentationLoss(config['loss'])
         self.metrics = SegmentationMetrics()
+        if self.local_rank == 0:
+            self.logger.info("Loss function and metrics initialized")
         
-        # Setup optimizer and scheduler
-        self.optimizer, self.scheduler = self.model.configure_optimizers(config)
+        # Setup optimizer and scheduler (access underlying model if wrapped with DDP)
+        if self.local_rank == 0:
+            self.logger.info("Setting up optimizer and scheduler")
         
-        # Setup mixed precision
-        self.scaler = GradScaler() if config['training']['mixed_precision'] else None
+        # Access the underlying model for parameter grouping
+        underlying_model = self.model.module if hasattr(self.model, 'module') else self.model
+        self.optimizer, self.scheduler = self._setup_optimizer_and_scheduler(underlying_model)
+        if self.local_rank == 0:
+            self.logger.info("Optimizer and scheduler initialized")
         
-        # Setup logging
-        self.logger = logging.getLogger(__name__)
+        # Setup mixed precision training
+        self.use_amp = config['training'].get('mixed_precision', True)
+        if self.use_amp:
+            self.scaler = GradScaler()
+            if self.local_rank == 0:
+                self.logger.info("Mixed precision training enabled")
+        else:
+            self.scaler = None
+            if self.local_rank == 0:
+                self.logger.info("Mixed precision training disabled")
         
         # Setup checkpointing
-        self.checkpoint_dir = Path(config['training']['checkpoint_dir'])
+        checkpoint_dir = config['training'].get('checkpoint_dir', './checkpoints')
+        self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         
-        # Training metrics tracking
-        self.train_metrics = []
-        self.val_metrics = []
-        
-        # Setup MLflow logger (only on main process)
-        if self.local_rank == 0:
-            try:
-                mlflow.autolog()  # native AML ↔ MLflow bridge
-                experiment_name = config.get('experiment_name', 'mip3d-bone-finetune')
-                run_name = config.get('run_name') or os.environ.get('AZUREML_JOB_NAME', 'local-training')
-                
-                # Log configuration parameters
-                mlflow.log_params(config)
-                self.logger.info(f"MLflow logging initialized for experiment: {experiment_name}")
-            except Exception as e:
-                self.logger.warning(f"Failed to initialize MLflow logging: {e}")
-                raise
-    
-    def _setup_distributed(self):
-        """Setup distributed training."""
+    def _setup_ddp(self):
+        """Setup Distributed Data Parallel."""
         self.model = self.model.to(self.device)
         
         if self.world_size > 1:
-            # Use FSDP for large model distributed training
-            if self.config.get('fsdp', {}).get('enabled', True):
-                self._setup_fsdp()
-            else:
-                self.model = DDP(self.model, device_ids=[self.local_rank])
-    
-    def _setup_fsdp(self):
-        """Setup Fully Sharded Data Parallel (FSDP)."""
-        fsdp_config = self.config['fsdp']
-        
-        # Auto wrap policy
-        auto_wrap_policy = size_based_auto_wrap_policy(
-            min_num_params=int(fsdp_config['min_num_params'])
-        )
-        
-        # CPU offload configuration
-        cpu_offload = CPUOffload(offload_params=fsdp_config['cpu_offload'])
-        
-        # Mixed precision configuration
-        mixed_precision = None
-        if fsdp_config['mixed_precision']:
-            from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
-            mixed_precision = torch.distributed.fsdp.MixedPrecision(
-                param_dtype=torch.float16,
-                reduce_dtype=torch.float16,
-                buffer_dtype=torch.float16,
-            )
-            self.scaler = ShardedGradScaler()
-        
-        # Backward prefetch
-        backward_prefetch = BackwardPrefetch.BACKWARD_POST if fsdp_config['backward_prefetch'] == 'backward_post' else None
-        
-        # Wrap model with FSDP
-        self.model = FSDP(
-            self.model,
-            auto_wrap_policy=auto_wrap_policy,
-            cpu_offload=cpu_offload,
-            mixed_precision=mixed_precision,
-            backward_prefetch=backward_prefetch,
-            forward_prefetch=fsdp_config['forward_prefetch'],
-            limit_all_gathers=fsdp_config['limit_all_gathers'],
-            use_orig_params=True
-        )
-        
-        if fsdp_config['activation_checkpointing']:
-            from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
-                checkpoint_wrapper,
-                CheckpointImpl,
-                apply_activation_checkpointing,
-            )
+            # Get DDP config from training config
+            ddp_config = self.config['training'].get('ddp', {})
             
-            # Apply activation checkpointing
-            apply_activation_checkpointing(
-                self.model,
-                checkpoint_wrapper_fn=checkpoint_wrapper,
-                check_fn=lambda module: isinstance(module, (torch.nn.TransformerEncoderLayer, torch.nn.TransformerDecoderLayer))
+            # Enable static graph for better performance
+            self.model = DDP(
+                self.model, 
+                device_ids=[self.local_rank],
+                find_unused_parameters=ddp_config.get('find_unused_parameters', False),
+                static_graph=ddp_config.get('static_graph', True),
+                gradient_as_bucket_view=ddp_config.get('gradient_as_bucket_view', True),
+                broadcast_buffers=ddp_config.get('broadcast_buffers', True),
+                bucket_cap_mb=ddp_config.get('bucket_cap_mb', 25)
             )
+            if self.local_rank == 0:
+                self.logger.info(f"DDP enabled with static graph on {self.world_size} processes")
+        else:
+            if self.local_rank == 0:
+                self.logger.info("Single GPU training")
     
-    def train_epoch(self, epoch: int, dataloader: DataLoader) -> Dict[str, float]:
-        """Train for one epoch with enhanced logging."""
+    def _setup_optimizer_and_scheduler(self, model):
+        """Setup component-wise optimizer with different learning rates."""
+        # Get component parameters from the model
+        component_params = model.get_component_parameters()
+        
+        # Build parameter groups with component-specific learning rates
+        param_groups = []
+        
+        # Use optimizer.component_lr from config, with fallback to learning_rates
+        optimizer_config = self.config['training']['optimizer']
+        lr_config = optimizer_config.get('component_lr', {})
+        
+        # Fallback to learning_rates if component_lr is not available
+        if not lr_config:
+            lr_config = self.config['training'].get('learning_rates', {})
+        
+        for component_name, params in component_params.items():
+            if params:  # Only add non-empty parameter lists
+                lr = lr_config.get(component_name, lr_config.get('default', 1e-4))
+                # Ensure learning rate is a float
+                lr = float(lr)
+                param_groups.append({
+                    'params': params,
+                    'lr': lr,
+                    'name': component_name
+                })
+                if self.local_rank == 0:
+                    self.logger.info(f"Component '{component_name}': {len(params)} param groups, LR={lr}")
+        
+        # Create optimizer
+        if optimizer_config['type'] == 'AdamW':
+            # Ensure proper type conversion for optimizer parameters
+            weight_decay = float(optimizer_config.get('weight_decay', 0.01))
+            eps = float(optimizer_config.get('eps', 1e-8))
+            betas = optimizer_config.get('betas', (0.9, 0.999))
+            
+            # Convert betas to tuple of floats if it's a list
+            if isinstance(betas, list):
+                betas = tuple(float(b) for b in betas)
+            
+            optimizer = torch.optim.AdamW(
+                param_groups,
+                weight_decay=weight_decay,
+                betas=betas,
+                eps=eps
+            )
+        else:
+            raise ValueError(f"Unsupported optimizer: {optimizer_config['type']}")
+        
+        # Create scheduler
+        scheduler_config = self.config['training']['scheduler']
+        if scheduler_config['type'] == 'cosine':
+            T_max = int(scheduler_config['T_max'])
+            eta_min = float(scheduler_config.get('eta_min', 0))
+            
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=T_max,
+                eta_min=eta_min
+            )
+        elif scheduler_config['type'] == 'step':
+            step_size = int(scheduler_config['step_size'])
+            gamma = float(scheduler_config.get('gamma', 0.1))
+            
+            scheduler = torch.optim.lr_scheduler.StepLR(
+                optimizer,
+                step_size=step_size,
+                gamma=gamma
+            )
+        else:
+            raise ValueError(f"Unsupported scheduler: {scheduler_config['type']}")
+        
+        return optimizer, scheduler
+    
+    def train_epoch(self) -> Dict[str, float]:
+        """Train for one epoch."""
         self.model.train()
         
-        total_loss = 0.0
-        total_loss_components = {}
-        total_metrics = {'dice': 0.0, 'iou': 0.0, 'sensitivity': 0.0, 'specificity': 0.0}
-        num_batches = len(dataloader)
+        epoch_metrics = defaultdict(float)
+        num_batches = len(self.train_dataloader)
         
-        # Setup progress bar
-        pbar = tqdm(dataloader, desc=f"Epoch {epoch}", disable=self.local_rank != 0)
+        start_time = time.time()
         
-        for batch_idx, batch in enumerate(pbar):
-            # Move batch to device
-            batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+        for batch_idx, batch in enumerate(self.train_dataloader):
+            batch_start_time = time.time()
             
-            # Forward pass
-            if self.scaler is not None:
-                with autocast():
-                    outputs = self.model(batch)
-                    loss_dict = self.loss_fn(outputs, batch)
-                    loss = loss_dict['total']
-                    
-                    # Scale loss for gradient accumulation
-                    loss = loss / self.config['training']['accumulate_grad_batches']
-                
-                # Backward pass
-                self.scaler.scale(loss).backward()
-                
-                # Gradient accumulation
-                if (batch_idx + 1) % self.config['training']['accumulate_grad_batches'] == 0:
-                    self.scaler.step(self.optimizer)
-                    self.scaler.update()
-                    self.optimizer.zero_grad()
-                    self.global_step += 1
-            else:
+            # Move batch to device
+            batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
+            
+            # Forward pass with autocast
+            with autocast(enabled=self.use_amp):
                 outputs = self.model(batch)
                 loss_dict = self.loss_fn(outputs, batch)
-                loss = loss_dict['total']
-                
-                # Scale loss for gradient accumulation
-                loss = loss / self.config['training']['accumulate_grad_batches']
-                
-                # Backward pass
-                loss.backward()
-                
-                # Gradient accumulation
-                if (batch_idx + 1) % self.config['training']['accumulate_grad_batches'] == 0:
-                    self.optimizer.step()
-                    self.optimizer.zero_grad()
-                    self.global_step += 1
+                total_loss = loss_dict['total'] 
+            
+            # Backward pass
+            self.optimizer.zero_grad()
+            if self.use_amp:
+                self.scaler.scale(total_loss).backward()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                total_loss.backward()
+                self.optimizer.step()
             
             # Update metrics
-            total_loss += loss.item() * self.config['training']['accumulate_grad_batches']
-            
-            # Accumulate loss components
-            for key, value in loss_dict.items():
-                if key not in total_loss_components:
-                    total_loss_components[key] = 0.0
-                total_loss_components[key] += value.item() if isinstance(value, torch.Tensor) else value
-            
-            # Calculate batch metrics
             with torch.no_grad():
-                batch_metrics = self.metrics.compute_batch_metrics(
-                    outputs['predictions']['pred_gmasks'],
-                    batch['mask']
-                )
+                predictions = outputs.get('pred_gmasks', outputs.get('predictions', {}).get('pred_gmasks'))
+                if predictions is None:
+                    self.logger.warning("No predictions found in model output")
+                    predictions = torch.zeros_like(batch['mask'])
+                
+                batch_metrics = self.metrics.compute_batch_metrics(predictions, batch['mask'])
+                
+                # Accumulate metrics
+                for key, value in loss_dict.items():
+                    if torch.is_tensor(value):
+                        epoch_metrics[f'train_{key}'] += value.item()
+                    else:
+                        epoch_metrics[f'train_{key}'] += value
+                
                 for key, value in batch_metrics.items():
-                    if key in total_metrics:
-                        total_metrics[key] += value
+                    epoch_metrics[f'train_{key}'] += value
             
-            # Update progress bar
-            if self.local_rank == 0:
-                pbar.set_postfix({
-                    'loss': f"{loss.item():.4f}",
-                    'dice': f"{batch_metrics['dice']:.4f}",
-                    'lr': f"{self.optimizer.param_groups[0]['lr']:.2e}"
-                })
+            # Log batch-level metrics
+            batch_time = time.time() - batch_start_time
+            log_interval = self.config['training'].get('log_every_n_steps', self.config['training'].get('log_interval', 50))
+            if self.local_rank == 0 and batch_idx % log_interval == 0:
+                self.logger.info(
+                    f"Epoch {self.current_epoch}, Batch {batch_idx}/{num_batches}, "
+                    f"Loss: {total_loss.item():.4f}, Time: {batch_time:.2f}s"
+                )
             
-            # Log step-level metrics to MLflow (every N steps)
-            if (self.global_step % self.config['training']['log_every_n_steps'] == 0 
-                and self.local_rank == 0):
-                try:
-                    step_losses = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
-                    mlflow.log_metrics({**step_losses, **batch_metrics}, step=self.global_step)
-                except Exception as e:
-                    self.logger.warning(f"Error logging step metrics to MLflow: {e}")
-                    raise
-            
-            # Log metrics (original file-based logging)
-            if self.global_step % self.config['training']['log_every_n_steps'] == 0 and self.local_rank == 0:
-                self._log_metrics(loss_dict, batch_metrics, 'train')
+            self.global_step += 1
         
-        # Average metrics
-        avg_loss = total_loss / num_batches
-        avg_loss_components = {k: v / num_batches for k, v in total_loss_components.items()}
-        avg_metrics = {k: v / num_batches for k, v in total_metrics.items()}
+        # Average metrics over batches
+        for key in epoch_metrics:
+            epoch_metrics[key] /= num_batches
         
-        # Update scheduler
+        # Update learning rate
         self.scheduler.step()
         
-        # Return combined results
-        result = {**avg_loss_components, **avg_metrics}
-        return result
+        epoch_time = time.time() - start_time
+        if self.local_rank == 0:
+            self.logger.info(f"Training epoch {self.current_epoch} completed in {epoch_time:.2f}s")
+        
+        return dict(epoch_metrics)
     
-    def validate_epoch(self, epoch: int, dataloader: DataLoader) -> Dict[str, float]:
+    def validate_epoch(self) -> Dict[str, float]:
         """Validate for one epoch."""
         self.model.eval()
         
-        total_loss = 0.0
-        total_loss_components = {}
-        total_metrics = {'dice': 0.0, 'iou': 0.0, 'sensitivity': 0.0, 'specificity': 0.0}
-        num_batches = len(dataloader)
+        epoch_metrics = defaultdict(float)
+        num_batches = len(self.val_dataloader)
+        
+        start_time = time.time()
         
         with torch.no_grad():
-            for batch_idx, batch in enumerate(dataloader):
+            for batch_idx, batch in enumerate(self.val_dataloader):
                 # Move batch to device
-                batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+                batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
                 
                 # Forward pass
-                if self.scaler is not None:
-                    with autocast():
-                        outputs = self.model(batch)
-                        loss_dict = self.loss_fn(outputs, batch)
-                        loss = loss_dict['total']
-                else:
+                with autocast(enabled=self.use_amp):
                     outputs = self.model(batch)
                     loss_dict = self.loss_fn(outputs, batch)
-                    loss = loss_dict['total']
                 
-                # Update loss
-                total_loss += loss.item()
+                # Update metrics
+                # Fixed: use the correct method name and extract predictions
+                predictions = outputs.get('pred_gmasks', outputs.get('predictions', {}).get('pred_gmasks'))
+                if predictions is None:
+                    self.logger.warning("No predictions found in model output")
+                    predictions = torch.zeros_like(batch['mask'])
                 
-                # Accumulate loss components
+                batch_metrics = self.metrics.compute_batch_metrics(predictions, batch['mask'])
+                
+                # Accumulate metrics
                 for key, value in loss_dict.items():
-                    if key not in total_loss_components:
-                        total_loss_components[key] = 0.0
-                    total_loss_components[key] += value.item() if isinstance(value, torch.Tensor) else value
+                    if torch.is_tensor(value):
+                        epoch_metrics[f'val_{key}'] += value.item()
+                    else:
+                        epoch_metrics[f'val_{key}'] += value
                 
-                # Calculate metrics
-                batch_metrics = self.metrics.compute_batch_metrics(
-                    outputs['predictions']['pred_gmasks'],
-                    batch['mask']
-                )
                 for key, value in batch_metrics.items():
-                    if key in total_metrics:
-                        total_metrics[key] += value
+                    epoch_metrics[f'val_{key}'] += value
         
-        # Average metrics
-        avg_loss = total_loss / num_batches
-        avg_loss_components = {k: v / num_batches for k, v in total_loss_components.items()}
-        avg_metrics = {k: v / num_batches for k, v in total_metrics.items()}
+        # Average metrics over batches
+        for key in epoch_metrics:
+            epoch_metrics[key] /= num_batches
         
-        # Log validation metrics
+        epoch_time = time.time() - start_time
         if self.local_rank == 0:
-            self._log_metrics(avg_loss_components, avg_metrics, 'val')
+            self.logger.info(f"Validation epoch {self.current_epoch} completed in {epoch_time:.2f}s")
         
-        # Return combined results
-        result = {**avg_loss_components, **avg_metrics}
-        return result
+        return dict(epoch_metrics)
     
-    def train(self):
-        """Main training loop with MLflow integration."""
-        self.logger.info(f"Starting training for {self.config['training']['max_epochs']} epochs")
-        
-        # Create dataloaders
-        train_sampler = None
-        val_sampler = None
-        
-        if self.world_size > 1:
-            from torch.utils.data.distributed import DistributedSampler
-            train_sampler = DistributedSampler(self.train_dataset, num_replicas=self.world_size, rank=self.local_rank)
-            val_sampler = DistributedSampler(self.val_dataset, num_replicas=self.world_size, rank=self.local_rank)
-        
-        train_loader = DataLoader(
-            self.train_dataset,
-            batch_size=self.config['training']['batch_size'],
-            sampler=train_sampler,
-            shuffle=(train_sampler is None),
-            **self.config['data_loading']
-        )
-        
-        val_loader = DataLoader(
-            self.val_dataset,
-            batch_size=self.config['training']['batch_size'],
-            sampler=val_sampler,
-            shuffle=False,
-            **self.config['data_loading']
-        )
+    def train(self, num_epochs: int):
+        """Main training loop."""
+        if self.local_rank == 0:
+            self.logger.info(f"Starting main training loop for {num_epochs} epochs")
         
         try:
-            # Training loop
-            for epoch in range(self.current_epoch, self.config['training']['max_epochs']):
+            for epoch in range(num_epochs):
                 self.current_epoch = epoch
                 
                 # Set sampler epoch for distributed training
-                if train_sampler is not None:
-                    train_sampler.set_epoch(epoch)
+                if hasattr(self.train_dataloader, 'sampler') and hasattr(self.train_dataloader.sampler, 'set_epoch'):
+                    self.train_dataloader.sampler.set_epoch(epoch)
                 
                 # Train epoch
-                train_metrics = self.train_epoch(epoch, train_loader)
-                self.train_metrics.append(train_metrics)
+                train_metrics = self.train_epoch()
                 
                 # Validate epoch
-                val_metrics = None
-                if epoch % self.config['training']['eval_every_n_epochs'] == 0:
-                    val_metrics = self.validate_epoch(epoch, val_loader)
-                    self.val_metrics.append(val_metrics)
-                    
-                    # Check for best model
-                    monitor_metric = self.config['training'].get('monitor_metric', 'dice')
-                    current_metric = val_metrics.get(monitor_metric, 0.0)
-                    is_best = current_metric > self.best_metric
+                val_metrics = self.validate_epoch()
+                
+                # Combine metrics
+                all_metrics = {**train_metrics, **val_metrics}
+                
+                # Log metrics
+                if self.local_rank == 0:
+                    self._log_epoch_metrics(all_metrics)
+                
+                # Save checkpoint
+                if self.local_rank == 0:
+                    # Fixed: use consistent metric name
+                    current_dice = val_metrics.get('val_dice', 0)
+                    is_best = current_dice > self.best_metric
                     if is_best:
-                        self.best_metric = current_metric
+                        self.best_metric = current_dice
                     
-                    # Save checkpoint
-                    if self.local_rank == 0:
-                        self._save_checkpoint(epoch, val_metrics, is_best)
+                    self.save_checkpoint(epoch, all_metrics, is_best)
                 
-                # Save regular checkpoint
-                if epoch % self.config['training']['save_every_n_epochs'] == 0 and self.local_rank == 0:
-                    self._save_checkpoint(epoch, train_metrics)
-                
-                # Log to MLflow
-                if self.local_rank == 0:
-                    try:
-                        # Log all metrics together
-                        epoch_metrics = {**train_metrics}
-                        if val_metrics:
-                            epoch_metrics.update({f"val_{k}": v for k, v in val_metrics.items()})
-                        
-                        mlflow.log_metrics(epoch_metrics, step=epoch)
-                    except Exception as e:
-                        self.logger.warning(f"Error logging epoch metrics to MLflow: {e}")
-                        raise
-                
-                # Log epoch summary
-                if self.local_rank == 0:
-                    self.logger.info(f"Epoch {epoch}: Train Loss={train_metrics.get('total', 0):.4f}, "
-                                   f"Train Dice={train_metrics.get('dice', 0):.4f}")
-                    if val_metrics:
-                        self.logger.info(f"Epoch {epoch}: Val Loss={val_metrics.get('total', 0):.4f}, "
-                                       f"Val Dice={val_metrics.get('dice', 0):.4f}")
-        finally:
-            # MLflow run ends automatically in Azure ML
-            pass
-    
-    def _log_metrics(self, loss_dict: Dict[str, torch.Tensor], metrics: Dict[str, float], phase: str):
-        """Log metrics to console and file."""
-        log_data = {
-            'epoch': self.current_epoch,
-            'global_step': self.global_step,
-            'phase': phase,
-            'losses': {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()},
-            'metrics': metrics
-        }
+                # Synchronize processes
+                if self.world_size > 1:
+                    dist.barrier()
         
-        # Log to file
-        log_file = self.checkpoint_dir / f"{phase}_metrics.jsonl"
-        with open(log_file, 'a') as f:
-            f.write(json.dumps(log_data) + '\n')
+        except Exception as e:
+            if self.local_rank == 0:
+                self.logger.error(f"Training failed: {e}")
+            raise e
     
-    def _save_checkpoint(self, epoch: int, metrics: Dict[str, float], is_best: bool = False):
-        """Save model checkpoint."""
+    def _log_epoch_metrics(self, metrics: Dict[str, float]):
+        """Log metrics for the current epoch."""
+        # Log to console
+        metric_str = " | ".join([f"{k}: {v:.4f}" for k, v in metrics.items()])
+        self.logger.info(f"Epoch {self.current_epoch} - {metric_str}")
+        
+        try:
+            mlflow.log_metrics(metrics, step=self.current_epoch)
+        except Exception as e:
+            self.logger.warning(f"Failed to log metrics to MLflow: {e}")
+    
+    def save_checkpoint(self, epoch: int, metrics: Dict[str, float], is_best: bool = False):
+        """Save training checkpoint."""
+        # Get the underlying model (unwrap DDP if necessary)
+        model_to_save = self.model.module if hasattr(self.model, 'module') else self.model
+        
         checkpoint = {
             'epoch': epoch,
-            'global_step': self.global_step,
-            'model_state_dict': self.model.state_dict(),
+            'model_state_dict': model_to_save.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
             'scheduler_state_dict': self.scheduler.state_dict(),
-            'best_metric': self.best_metric,
             'metrics': metrics,
-            'config': self.config
+            'config': self.config,
+            'global_step': self.global_step,
+            'best_metric': self.best_metric
         }
         
-        if self.scaler is not None:
+        if self.use_amp and self.scaler is not None:
             checkpoint['scaler_state_dict'] = self.scaler.state_dict()
         
-        # Save checkpoint
+        # Save regular checkpoint
         checkpoint_path = self.checkpoint_dir / f"checkpoint_epoch_{epoch}.pt"
         torch.save(checkpoint, checkpoint_path)
         
-        # Save best model
+        # Save best checkpoint
         if is_best:
-            best_path = self.checkpoint_dir / "best_model.pt"
+            best_path = self.checkpoint_dir / "best_checkpoint.pt"
             torch.save(checkpoint, best_path)
-            monitor_metric = self.config['training'].get('monitor_metric', 'dice')
-            self.logger.info(f"Saved best model at epoch {epoch} with {monitor_metric}={metrics.get(monitor_metric, 0):.4f}")
-            
-            # Log best model to MLflow
-            if self.local_rank == 0:
-                try:
-                    mlflow.pytorch.log_model(self.model, "best_model")
-                except Exception as e:
-                    self.logger.warning(f"Error logging model to MLflow: {e}")
-                    raise
+            self.logger.info(f"New best checkpoint saved with metric: {self.best_metric:.4f}")
         
-        # Clean up old checkpoints
-        self._cleanup_checkpoints()
-    
-    def _cleanup_checkpoints(self):
-        """Clean up old checkpoints, keeping only the top k."""
-        checkpoints = list(self.checkpoint_dir.glob("checkpoint_epoch_*.pt"))
-        if len(checkpoints) > self.config['training']['save_top_k']:
-            # Sort by epoch number
-            checkpoints.sort(key=lambda x: int(x.stem.split('_')[-1]))
-            # Remove oldest checkpoints
-            for checkpoint in checkpoints[:-self.config['training']['save_top_k']]:
-                checkpoint.unlink()
+        # Save latest checkpoint
+        latest_path = self.checkpoint_dir / "latest_checkpoint.pt"
+        torch.save(checkpoint, latest_path)
+        
+        self.logger.info(f"Checkpoint saved: {checkpoint_path}")
     
     def load_checkpoint(self, checkpoint_path: str):
-        """Load checkpoint for resuming training."""
+        """Load training checkpoint for resuming training."""
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
         
-        self.model.load_state_dict(checkpoint['model_state_dict'])
+        # Load model state
+        model_to_load = self.model.module if hasattr(self.model, 'module') else self.model
+        model_to_load.load_state_dict(checkpoint['model_state_dict'])
+        
+        # Load optimizer and scheduler
         self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         
-        if self.scaler is not None and 'scaler_state_dict' in checkpoint:
-            self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
-        
-        self.current_epoch = checkpoint['epoch']
+        # Load training state
+        self.current_epoch = checkpoint['epoch'] + 1
         self.global_step = checkpoint['global_step']
         self.best_metric = checkpoint['best_metric']
         
-        self.logger.info(f"Resumed training from epoch {self.current_epoch}")
+        # Load scaler if using mixed precision
+        if self.use_amp and self.scaler is not None and 'scaler_state_dict' in checkpoint:
+            self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
+        
+        self.logger.info(f"Checkpoint loaded from {checkpoint_path}")
+        self.logger.info(f"Resuming from epoch {self.current_epoch}, global step {self.global_step}")

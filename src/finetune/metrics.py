@@ -3,6 +3,7 @@ Evaluation metrics for MedImageParse3D bone segmentation.
 """
 
 import torch
+import torch.nn.functional as F 
 import numpy as np
 from typing import Dict, List
 from scipy.spatial.distance import directed_hausdorff
@@ -16,6 +17,17 @@ class SegmentationMetrics:
     
     def dice_coefficient(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Calculate Dice coefficient."""
+        # Handle resolution mismatch
+        if pred.shape[-2:] != target.shape[-2:]:
+            pred = F.interpolate(
+                pred.unsqueeze(0) if pred.dim() == 3 else pred,
+                size=target.shape[-2:],
+                mode='bilinear',
+                align_corners=False
+            )
+            if pred.dim() == 4 and pred.size(0) == 1:
+                pred = pred.squeeze(0)
+        
         pred = torch.sigmoid(pred) > 0.5
         target = target > 0.5
         
@@ -27,6 +39,17 @@ class SegmentationMetrics:
     
     def iou_score(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Calculate IoU (Intersection over Union)."""
+        # Handle resolution mismatch
+        if pred.shape[-2:] != target.shape[-2:]:
+            pred = F.interpolate(
+                pred.unsqueeze(0) if pred.dim() == 3 else pred,
+                size=target.shape[-2:],
+                mode='bilinear',
+                align_corners=False
+            )
+            if pred.dim() == 4 and pred.size(0) == 1:
+                pred = pred.squeeze(0)
+        
         pred = torch.sigmoid(pred) > 0.5
         target = target > 0.5
         
@@ -38,6 +61,17 @@ class SegmentationMetrics:
     
     def sensitivity(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Calculate sensitivity (recall)."""
+        # Handle resolution mismatch
+        if pred.shape[-2:] != target.shape[-2:]:
+            pred = F.interpolate(
+                pred.unsqueeze(0) if pred.dim() == 3 else pred,
+                size=target.shape[-2:],
+                mode='bilinear',
+                align_corners=False
+            )
+            if pred.dim() == 4 and pred.size(0) == 1:
+                pred = pred.squeeze(0)
+        
         pred = torch.sigmoid(pred) > 0.5
         target = target > 0.5
         
@@ -49,6 +83,17 @@ class SegmentationMetrics:
     
     def specificity(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Calculate specificity."""
+        # Handle resolution mismatch
+        if pred.shape[-2:] != target.shape[-2:]:
+            pred = F.interpolate(
+                pred.unsqueeze(0) if pred.dim() == 3 else pred,
+                size=target.shape[-2:],
+                mode='bilinear',
+                align_corners=False
+            )
+            if pred.dim() == 4 and pred.size(0) == 1:
+                pred = pred.squeeze(0)
+        
         pred = torch.sigmoid(pred) > 0.5
         target = target > 0.5
         
@@ -60,6 +105,17 @@ class SegmentationMetrics:
     
     def hausdorff_distance(self, pred: torch.Tensor, target: torch.Tensor) -> float:
         """Calculate Hausdorff distance."""
+        # Handle resolution mismatch
+        if pred.shape[-2:] != target.shape[-2:]:
+            pred = F.interpolate(
+                pred.unsqueeze(0) if pred.dim() == 3 else pred,
+                size=target.shape[-2:],
+                mode='bilinear',
+                align_corners=False
+            )
+            if pred.dim() == 4 and pred.size(0) == 1:
+                pred = pred.squeeze(0)
+        
         pred_np = (torch.sigmoid(pred) > 0.5).cpu().numpy()
         target_np = (target > 0.5).cpu().numpy()
         

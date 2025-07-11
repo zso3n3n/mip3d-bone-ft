@@ -5,44 +5,62 @@ training:
   distributed: true
   world_size: 8  # 2 nodes × 4 GPUs each
   mixed_precision: true
-  gradient_checkpointing: true
-  
-  # Training hyperparameters
-  batch_size: 2  # Per GPU
-  accumulate_grad_batches: 4  # Effective batch size = 2 * 8 * 4 = 64
-  max_epochs: 3
-  warmup_epochs: 1
-  
-  # Learning rates for different components
-  learning_rates:
-    backbone: 1e-5
-    head: 1e-4
-    text_encoder: 5e-5
-    new_components: 1e-3
-  
-  # Optimizer settings
-  optimizer:
-    type: "AdamW"
-    weight_decay: 0.01
-    beta1: 0.9
-    beta2: 0.999
-    eps: 1e-8
-  
-  # Scheduler settings
-  scheduler:
-    type: "cosine"
-    min_lr: 1e-6
-    warmup_steps: 1000
-  
+  gradient_checkpointing: false
+
   # Checkpointing
-  checkpoint_dir: ""  # Will be overridden by CLI
-  save_every_n_epochs: 5
-  save_top_k: 3
+  save_every_n_epochs: 50
+  save_top_k: 1
   monitor_metric: "val_dice"
   
   # Logging
   log_every_n_steps: 50
   eval_every_n_epochs: 1
+
+  # Training hyperparameters (optimized for DDP without memory constraints)
+  max_epochs: 5
+  warmup_epochs: 1
+  batch_size: 4 
+  accumulate_grad_batches: 2 
+  
+  # DDP-specific settings (optimized for new single-pass architecture)
+  ddp:
+    enabled: true
+    find_unused_parameters: false 
+    static_graph: true             
+    gradient_as_bucket_view: true
+    broadcast_buffers: true
+    bucket_cap_mb: 50 
+  
+  # Learning rates for different components (updated for new architecture)
+  learning_rates:
+    backbone: 1e-5          # (frozen in current config)
+    pixel_decoder: 5e-5     # Multi-scale feature fusion
+    predictor: 1e-4         # Main segmentation decoder (replaces 'head')
+    text_encoder: 5e-5      # (frozen in current config) 
+    new_components: 1e-3    # Auxiliary heads (bone classifier + object existence)
+
+  # Optimizer configuration (required by trainer)
+  optimizer:
+    type: "AdamW"
+    weight_decay: 0.01
+    betas: [0.9, 0.999]
+    eps: 1e-8
+    component_lr:
+      backbone: 1e-5
+      pixel_decoder: 5e-5
+      seg_predictor: 1e-4
+      predictor: 1e-4
+      text_encoder: 5e-5
+      language_encoder: 5e-5
+      bone_classifier: 1e-3
+      object_existence_head: 1e-3
+      new_components: 1e-3
+      default: 1e-4
+
+  scheduler:
+    type: "cosine"
+    eta_min: 1e-6
+    
 
 model:
   backbone:
@@ -75,15 +93,19 @@ model:
       type: "seem_decoder_3D"
   
   num_bone_classes: 15
-  freeze_components: ["backbone"]  # [backbone, head, text_encoder, pixel_decoder, predictor, all]
+  freeze_components: ["backbone", "language_encoder"]  # [backbone, language_encoder, pixel_decoder, predictor, output_layers, all]
   convolute_outputs: true
   out_channels_1: 10
 
 dataset:
-  data_path: ""  # Will be overridden by CLI
   image_size: 512
   slice_thickness: 1
   intensity_clip_percentiles: [0.5, 99.5]
+  train_split: 0.8 
+  val_split: 0.2   
+  test_split: 0.0  
+  seed: 123 
+  
   augmentation:
     rotation_range: 10
     scaling_range: [0.9, 1.1]
@@ -166,17 +188,10 @@ evaluation:
   num_visualization_samples: 10
 
 data_loading:
-  num_workers: 4
+  num_workers: 8  # Increase from 4 for better performance
   pin_memory: true
   persistent_workers: true
-  prefetch_factor: 2
+  prefetch_factor: 4  # Increase from 2
+  drop_last: true  # Ensure consistent batch sizes across ranks
 
-# FSDP Configuration
-fsdp:
-  min_num_params: 1e8  # 100M parameters
-  mixed_precision: true
-  cpu_offload: false
-  activation_checkpointing: true
-  backward_prefetch: "backward_post"
-  forward_prefetch: false
-  limit_all_gathers: true
+# Remove FSDP configuration - using DDP instead

@@ -23,9 +23,3 @@ lang_projection:
       - 512 
       - 512
 max_token_num: 77
-# queue_operator:
-#   test_queue:
-#     _target_: torch.randn
-#     size: 
-#       - 10 
-#       - 256
