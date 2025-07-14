@@ -1,507 +1,490 @@
 """
-Fine-tuning trainer for MedImageParse3D on bone segmentation.
-Supports multi-GPU training with FSDP and gradient accumulation.
+Fine-tuning trainer for MedImageParse3D bone segmentation model.
+Supports distributed training, MLflow logging
 """
 
-import os
+import logging
+import time
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from torch.utils.data import DataLoader
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp.wrap import size_based_auto_wrap_policy
-from functools import partial
-from torch.distributed.fsdp import MixedPrecision
 import torch.distributed as dist
-from torch.utils.data.distributed import DistributedSampler
-from datetime import timedelta
-import time
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader
+from torch.cuda.amp import GradScaler, autocast
+from pathlib import Path
+from typing import Dict, Any
+import mlflow
+import numpy as np
+from collections import defaultdict
 
-from tqdm import tqdm
-from typing import Dict
-
-from dataset import TotalSegKSHDataset, collate_fn
 from losses import SegmentationLoss
 from metrics import SegmentationMetrics
 
 
-class FinetuneTrainer:
-    """Trainer class for fine-tuning MedImageParse3D."""
+class Trainer:
+    """
+    Trainer for fine-tuning MedImageParse3D model with distributed training support.
+    
+    Key features:
+    - Distributed Data Parallel (DDP) training
+    - Mixed precision training
+    - MLflow experiment tracking
+    - Component-wise optimizer with different learning rates
+    - Robust checkpointing and recovery
+    """
     
     def __init__(
         self,
         model: nn.Module,
-        train_dataset: TotalSegKSHDataset,
-        val_dataset: TotalSegKSHDataset,
-        config: Dict,
+        train_dataloader: DataLoader,
+        val_dataloader: DataLoader,
+        config: Dict[str, Any],
         local_rank: int = 0,
         world_size: int = 1
     ):
+        """
+        Initialize trainer.
+        
+        Args:
+            model: The fine-tuned model (weights should already be loaded)
+            train_dataloader: Training data loader
+            val_dataloader: Validation data loader  
+            config: Training configuration
+            local_rank: Local rank for distributed training
+            world_size: Total number of processes
+        """
+        self.model = model
+        self.train_dataloader = train_dataloader
+        self.val_dataloader = val_dataloader
         self.config = config
         self.local_rank = local_rank
-        self.world_size = world_size
-        self.device = torch.device(f"cuda:{local_rank}")
-        
-        # Initialize distributed training with better error handling
-        if world_size > 1:
-            self._setup_distributed()
-        
-        # Setup model with FSDP
-        self.model = self._setup_fsdp_model(model)
-        
-        # Setup data loaders
-        self.train_loader = self._create_dataloader(train_dataset, shuffle=True)
-        self.val_loader = self._create_dataloader(val_dataset, shuffle=False)
-        
-        # Setup optimizer and scheduler
-        self.optimizer = self._create_optimizer()
-        self.scheduler = self._create_scheduler()
-        
-        # Setup loss and metrics
-        self.criterion = SegmentationLoss(config['loss'])
-        self.metrics = SegmentationMetrics()
+
+        # Use simplified logging
+        self.logger = logging.getLogger()
+
+        # Use torch.distributed.get_world_size() if available, otherwise fallback to parameter
+        if dist.is_initialized():
+            self.world_size = dist.get_world_size()
+        else:
+            self.world_size = world_size
+        self.device = torch.device(f'cuda:{local_rank}')
         
         # Training state
-        self.epoch = 0
-        self.step = 0
-        self.best_val_dice = 0.0
-    
-    def _setup_distributed(self):
-        """Setup distributed training with better error handling."""
-        # Only initialize process group if not already initialized
-        if dist.is_available() and not dist.is_initialized():
-            print(f"Initializing distributed training on rank {self.local_rank}")
-            
-            # Set NCCL timeout to be more lenient
-            os.environ['NCCL_TIMEOUT'] = '3600'  # 1 hour timeout
-            os.environ['NCCL_HEARTBEAT_TIMEOUT_SEC'] = '300'  # 5 minutes
-            
-            # Configure NCCL to handle P2P issues
-            os.environ['NCCL_P2P_DISABLE'] = '1'  # Disable P2P to avoid issues
-            os.environ['NCCL_IB_DISABLE'] = '1'   # Disable InfiniBand
-            os.environ['NCCL_NET_GDR_DISABLE'] = '1'  # Disable GPU Direct RDMA
-            
-            # Force NCCL to use networking
-            os.environ['NCCL_NET'] = 'Socket'
-            
-            # Add debug info
+        self.current_epoch = 0
+        self.global_step = 0
+        
+        # Initialize best_metric based on monitor_metric direction
+        monitor_metric = config['training'].get('monitor_metric', 'val_dice_score')
+        monitor_mode = config['training'].get('monitor_mode', 'max')
+        self.best_metric = float('-inf') if monitor_mode == 'max' else float('inf')
+        
+        # Setup DDP for distributed training
+        if self.local_rank == 0:
+            self.logger.info("Setting up DDP for distributed training")
+        self._setup_ddp()
+        if self.local_rank == 0:
+            self.logger.info("DDP setup completed")
+        
+        # Setup loss and metrics
+        if self.local_rank == 0:
+            self.logger.info("Setting up loss function and metrics")
+        self.loss_fn = SegmentationLoss(config['loss'])
+        self.metrics = SegmentationMetrics()
+        if self.local_rank == 0:
+            self.logger.info("Loss function and metrics initialized")
+        
+        # Setup optimizer and scheduler (access underlying model if wrapped with DDP)
+        if self.local_rank == 0:
+            self.logger.info("Setting up optimizer and scheduler")
+        
+        # Access the underlying model for parameter grouping
+        underlying_model = self.model.module if hasattr(self.model, 'module') else self.model
+        self.optimizer, self.scheduler = self._setup_optimizer_and_scheduler(underlying_model)
+        if self.local_rank == 0:
+            self.logger.info("Optimizer and scheduler initialized")
+        
+        # Setup mixed precision training
+        self.use_amp = config['training'].get('mixed_precision', True)
+        if self.use_amp:
+            self.scaler = GradScaler()
             if self.local_rank == 0:
-                print("NCCL Configuration:")
-                print(f"  - P2P Disabled: {os.environ.get('NCCL_P2P_DISABLE', 'Not set')}")
-                print(f"  - IB Disabled: {os.environ.get('NCCL_IB_DISABLE', 'Not set')}")
-                print(f"  - Net: {os.environ.get('NCCL_NET', 'Not set')}")
-                print(f"  - Timeout: {os.environ.get('NCCL_TIMEOUT', 'Not set')}")
+                self.logger.info("Mixed precision training enabled")
+        else:
+            self.scaler = None
+            if self.local_rank == 0:
+                self.logger.info("Mixed precision training disabled")
+        
+        # Setup checkpointing
+        checkpoint_dir = config['training'].get('checkpoint_dir', './checkpoints')
+        self.checkpoint_dir = Path(checkpoint_dir)
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        
+    def _setup_ddp(self):
+        """Setup Distributed Data Parallel."""
+        self.model = self.model.to(self.device)
+        
+        if self.world_size > 1:
+            # Get DDP config from training config
+            ddp_config = self.config['training'].get('ddp', {})
             
-            try:
-                dist.init_process_group(
-                    backend="nccl",
-                    init_method="env://",
-                    timeout=timedelta(hours=1),
-                    rank=int(os.environ.get('RANK', 0)),
-                    world_size=self.world_size
-                )
-                print(f"Successfully initialized process group on rank {self.local_rank}")
-            except Exception as e:
-                print(f"Failed to initialize process group: {e}")
-                print("Falling back to single GPU training...")
-                self.world_size = 1
-                return
-        
-        torch.cuda.set_device(self.local_rank)
-        
-        # Synchronize all processes
-        if self.world_size > 1:
-            dist.barrier()
-            print(f"Rank {self.local_rank} passed barrier")
-    
-    def _setup_fsdp_model(self, model: nn.Module) -> FSDP:
-        """Setup model with Fully Sharded Data Parallel."""
-        
-        # Mixed precision policy
-        mixed_precision_policy = MixedPrecision(
-            param_dtype=torch.float16,
-            reduce_dtype=torch.float16,
-            buffer_dtype=torch.float16,
-        )
-        
-        # Auto wrap policy for FSDP - use size-based policy
-        auto_wrap_policy = partial(
-            size_based_auto_wrap_policy,
-            min_num_params=int(1e8)  # Wrap modules with 100M+ parameters
-        )
-        
-        # Move model to device first
-        model = model.to(self.device)
-        
-        if self.world_size > 1:
-            try:
-                model = FSDP(
-                    model,
-                    auto_wrap_policy=auto_wrap_policy,
-                    mixed_precision=mixed_precision_policy,
-                    device_id=self.local_rank,
-                    use_orig_params=True,  # For optimizer state dict compatibility
-                    sync_module_states=True,  # Ensure all processes have the same initial state
-                )
-                print(f"Successfully wrapped model with FSDP on rank {self.local_rank}")
-            except Exception as e:
-                print(f"Failed to wrap model with FSDP: {e}")
-                print("Falling back to single GPU training...")
-                self.world_size = 1
-        
-        return model
-    
-    def _create_dataloader(self, dataset: TotalSegKSHDataset, shuffle: bool) -> DataLoader:
-        """Create distributed data loader."""
-        
-        sampler = None
-        if self.world_size > 1:
-            sampler = DistributedSampler(
-                dataset,
-                num_replicas=self.world_size,
-                rank=self.local_rank,
-                shuffle=shuffle,
-                drop_last=True  # Ensure consistent batch sizes across ranks
+            # Enable static graph for better performance
+            self.model = DDP(
+                self.model, 
+                device_ids=[self.local_rank],
+                find_unused_parameters=ddp_config.get('find_unused_parameters', False),
+                static_graph=ddp_config.get('static_graph', True),
+                gradient_as_bucket_view=ddp_config.get('gradient_as_bucket_view', True),
+                broadcast_buffers=ddp_config.get('broadcast_buffers', True),
+                bucket_cap_mb=ddp_config.get('bucket_cap_mb', 25)
             )
-            shuffle = False  # Sampler handles shuffling
-        
-        return DataLoader(
-            dataset,
-            batch_size=self.config['training']['batch_size'],
-            shuffle=shuffle,
-            sampler=sampler,
-            num_workers=self.config['training']['num_workers'],
-            pin_memory=True,
-            collate_fn=collate_fn,
-            drop_last=True,
-            persistent_workers=True if self.config['training']['num_workers'] > 0 else False
-        )
+            if self.local_rank == 0:
+                self.logger.info(f"DDP enabled with static graph on {self.world_size} processes")
+        else:
+            if self.local_rank == 0:
+                self.logger.info("Single GPU training")
     
-    def _create_optimizer(self) -> torch.optim.Optimizer:
-        """Create optimizer with different learning rates for different components."""
+    def _setup_optimizer_and_scheduler(self, model):
+        """Setup optimizer with component-specific learning rates and scheduler."""
+        config = self.config['training']
+        component_lr = config['optimizer']['component_lr']
         
-        # Separate parameters for different components
-        backbone_params = []
-        head_params = []
-        text_encoder_params = []
+        # Get frozen components from model config
+        frozen_components = self.config['model'].get('freeze_components', [])
         
-        for name, param in self.model.named_parameters():
-            if not param.requires_grad:
+        # Track parameters that have been assigned to avoid duplicates
+        assigned_params = set()
+        param_groups = []
+        
+        # Helper function to add parameter group safely
+        def add_param_group(params, lr, name):
+            # Filter out already assigned parameters
+            new_params = []
+            for p in params:
+                if id(p) not in assigned_params:
+                    assigned_params.add(id(p))
+                    new_params.append(p)
+                else:
+                    if self.local_rank == 0:
+                        self.logger.warning(f"Parameter from {name} already assigned to another group, skipping")
+            
+            if new_params:  # Only add group if there are new parameters
+                param_groups.append({
+                    'params': new_params,
+                    'lr': float(lr),
+                    'name': name
+                })
+        
+        # Define component mappings
+        component_mappings = {
+            'backbone': ['backbone'],
+            'pixel_decoder': ['pixel_decoder'],
+            'seg_predictor': ['seg_predictor'],
+            'text_encoder': ['seg_predictor.text_encoder'], 
+            'language_encoder': ['seg_predictor.language_encoder'],
+            'bone_classifier': ['bone_classifier'],
+            'object_existence_head': ['object_existence_head']
+        }
+        
+        # Add parameters for each component
+        for component_name, lr in component_lr.items():
+            if component_name == 'default':
                 continue
-                
-            if 'backbone' in name:
-                backbone_params.append(param)
-            elif 'language_encoder' in name or 'text' in name:
-                text_encoder_params.append(param)
-            else:
-                head_params.append(param)
-        
-        # Different learning rates for different components
-        lr_config = self.config['optimizer']['learning_rates']
-        param_groups = [
-            {'params': backbone_params, 'lr': lr_config['backbone']},
-            {'params': head_params, 'lr': lr_config['head']}, 
-            {'params': text_encoder_params, 'lr': lr_config['text_encoder']}
-        ]
-        
-        optimizer_config = self.config['optimizer']
-        if optimizer_config['type'] == 'adamw':
-            optimizer = torch.optim.AdamW(
-                param_groups,
-                weight_decay=optimizer_config['weight_decay'],
-                betas=optimizer_config['betas']
-            )
-        else:
-            raise ValueError(f"Unsupported optimizer: {optimizer_config['type']}")
             
-        return optimizer
-    
-    def _create_scheduler(self) -> torch.optim.lr_scheduler._LRScheduler:
-        """Create learning rate scheduler."""
+            # Skip frozen components
+            if component_name in frozen_components:
+                if self.local_rank == 0:
+                    self.logger.info(f"Skipping frozen component: {component_name}")
+                continue
+
+            lr = float(lr)
+
+            if component_name in component_mappings:
+                for module_path in component_mappings[component_name]:
+                    module = model
+                    for part in module_path.split('.'):
+                        if hasattr(module, part):
+                            module = getattr(module, part)
+                        else:
+                            module = None
+                            break
+                    
+                    if module is not None and hasattr(module, 'parameters'):
+                        # Only add parameters that require gradients
+                        params = [p for p in module.parameters() if p.requires_grad]
+                        if params:
+                            add_param_group(params, lr, component_name)
         
-        scheduler_config = self.config['scheduler']
-        max_epochs = self.config['training']['max_epochs']
+        # Collect remaining parameters for default group
+        all_assigned = set(assigned_params)
+        remaining_params = []
+        for p in model.parameters():
+            if p.requires_grad and id(p) not in all_assigned:
+                remaining_params.append(p)
         
-        if scheduler_config['type'] == 'cosine':
-            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                self.optimizer,
-                T_max=max_epochs,
-                eta_min=scheduler_config['min_lr']
-            )
-        elif scheduler_config['type'] == 'polynomial':
-            total_steps = len(self.train_loader) * max_epochs
-            scheduler = torch.optim.lr_scheduler.PolynomialLR(
-                self.optimizer,
-                total_iters=total_steps,
-                power=scheduler_config['power']
-            )
-        else:
-            raise ValueError(f"Unsupported scheduler: {scheduler_config['type']}")
-            
-        return scheduler
+        if remaining_params:
+            param_groups.append({
+                'params': remaining_params,
+                'lr': float(component_lr.get('default', 1e-4)),
+                'name': 'default'
+            })
+        
+        # Log parameter group info
+        if self.local_rank == 0:
+            self.logger.info(f"Optimizer parameter groups:")
+            for group in param_groups:
+                self.logger.info(f"  {group['name']}: {len(group['params'])} parameters, lr={group['lr']}")
+        
+        # Create optimizer
+        optimizer = torch.optim.AdamW(
+            param_groups,
+            weight_decay=config['optimizer']['weight_decay'],
+            betas=config['optimizer']['betas'],
+            eps=config['optimizer']['eps']
+        )
+        
+        # Create scheduler
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=config['scheduler'].get('T_max', config['max_epochs']),
+            eta_min=float(config['scheduler']['eta_min'])
+        )
+        
+        return optimizer, scheduler
     
     def train_epoch(self) -> Dict[str, float]:
         """Train for one epoch."""
         self.model.train()
         
-        epoch_losses = {'total': 0.0, 'segmentation': 0.0, 'object_existence': 0.0}
-        epoch_metrics = {'dice': 0.0, 'iou': 0.0}
+        epoch_metrics = defaultdict(float)
+        num_batches = len(self.train_dataloader)
         
-        num_batches = len(self.train_loader)
-        accumulation_steps = self.config['training']['gradient_accumulation_steps']
+        start_time = time.time()
         
-        progress_bar = tqdm(
-            self.train_loader, 
-            desc=f"Epoch {self.epoch}",
-            disable=self.local_rank != 0
-        )
-        
-        for batch_idx, batch in enumerate(progress_bar):
-            try:
-                # Move batch to device
-                batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v 
-                        for k, v in batch.items()}
-                
-                # Forward pass
-                with torch.cuda.amp.autocast():
-                    outputs = self.model(
-                        {"image": batch['image'], "text": batch['text']},
-                        mode="train"
-                    )
-                    
-                    # Compute loss
-                    loss_dict = self.criterion(outputs, batch)
-                    total_loss = loss_dict['total_loss'] / accumulation_steps
-                
-                # Backward pass with gradient accumulation
-                total_loss.backward()
-                
-                # Update weights every accumulation_steps
-                if (batch_idx + 1) % accumulation_steps == 0:
-                    # Gradient clipping
-                    if self.config['training']['max_grad_norm'] > 0:
-                        torch.nn.utils.clip_grad_norm_(
-                            self.model.parameters(),
-                            self.config['training']['max_grad_norm']
-                        )
-                    
-                    self.optimizer.step()
-                    self.optimizer.zero_grad()
-                    
-                    if self.config['scheduler']['step_per_batch']:
-                        self.scheduler.step()
-                    
-                    self.step += 1
-                
-                # Compute metrics
-                with torch.no_grad():
-                    pred_masks = outputs['predictions']['pred_gmasks']
-                    gt_masks = batch['mask']
-                    
-                    batch_metrics = self.metrics.compute_batch_metrics(pred_masks, gt_masks)
-                    
-                    # Update epoch metrics
-                    for key in epoch_metrics:
-                        epoch_metrics[key] += batch_metrics[key]
-                    
-                    # Update epoch losses
-                    for key in epoch_losses:
-                        if key in loss_dict:
-                            epoch_losses[key] += loss_dict[key].item()
-                
-                # Update progress bar
-                if self.local_rank == 0:
-                    progress_bar.set_postfix({
-                        'loss': f"{total_loss.item():.4f}",
-                        'dice': f"{batch_metrics['dice']:.4f}",
-                        'lr': f"{self.optimizer.param_groups[0]['lr']:.2e}"
-                    })
-                    
-            except Exception as e:
-                print(f"Error in training batch {batch_idx}: {e}")
-                if self.world_size > 1:
-                    # Synchronize error across processes
-                    dist.barrier()
-                continue
-        
-        # Synchronize metrics across processes
-        if self.world_size > 1:
-            self._synchronize_metrics(epoch_losses, epoch_metrics, num_batches)
-        else:
-            # Average metrics across epoch
-            for key in epoch_losses:
-                epoch_losses[key] /= num_batches
-            for key in epoch_metrics:
-                epoch_metrics[key] /= num_batches
-        
-        # Scheduler step (if not step_per_batch)
-        if not self.config['scheduler']['step_per_batch']:
-            self.scheduler.step()
-        
-        return {**epoch_losses, **epoch_metrics}
-    
-    def _synchronize_metrics(self, losses: Dict, metrics: Dict, num_batches: int):
-        """Synchronize metrics across distributed processes."""
-        try:
-            # Convert to tensors and synchronize
-            for key in losses:
-                loss_tensor = torch.tensor(losses[key], device=self.device)
-                dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
-                losses[key] = loss_tensor.item() / (self.world_size * num_batches)
+        for batch_idx, batch in enumerate(self.train_dataloader):
+            batch_start_time = time.time()
             
-            for key in metrics:
-                metric_tensor = torch.tensor(metrics[key], device=self.device)
-                dist.all_reduce(metric_tensor, op=dist.ReduceOp.SUM)
-                metrics[key] = metric_tensor.item() / (self.world_size * num_batches)
-        except Exception as e:
-            print(f"Error synchronizing metrics: {e}")
-            # Fallback to local averaging
-            for key in losses:
-                losses[key] /= num_batches
-            for key in metrics:
-                metrics[key] /= num_batches
+            # Move batch to device
+            batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
+            
+            # Forward pass with autocast
+            with autocast(enabled=self.use_amp):
+                outputs = self.model(batch)
+                loss_dict = self.loss_fn(outputs, batch)
+                total_loss = loss_dict['total'] 
+            
+            # Backward pass
+            self.optimizer.zero_grad()
+            if self.use_amp:
+                self.scaler.scale(total_loss).backward()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                total_loss.backward()
+                self.optimizer.step()
+            
+            # Update metrics
+            with torch.no_grad():
+                predictions = outputs.get('pred_gmasks', outputs.get('predictions', {}).get('pred_gmasks'))
+                if predictions is None:
+                    self.logger.warning("No predictions found in model output")
+                    predictions = torch.zeros_like(batch['mask'])
+                
+                batch_metrics = self.metrics.compute_batch_metrics(predictions, batch['mask'])
+                
+                # Accumulate metrics
+                for key, value in loss_dict.items():
+                    if torch.is_tensor(value):
+                        epoch_metrics[f'train_{key}_loss'] += value.item()
+                    else:
+                        epoch_metrics[f'train_{key}_loss'] += value
+                
+                for key, value in batch_metrics.items():
+                    epoch_metrics[f'train_{key}_score'] += value
+            
+            # Log batch-level metrics
+            batch_time = time.time() - batch_start_time
+            log_interval = self.config['training'].get('log_every_n_steps', self.config['training'].get('log_interval', 50))
+            if self.local_rank == 0 and batch_idx % log_interval == 0:
+                self.logger.info(
+                    f"Epoch {self.current_epoch}, Batch {batch_idx}/{num_batches}, "
+                    f"Loss: {total_loss.item():.4f}, Time: {batch_time:.2f}s"
+                )
+            
+            self.global_step += 1
+        
+        # Average metrics over batches
+        for key in epoch_metrics:
+            epoch_metrics[key] /= num_batches
+        
+        # Update learning rate
+        self.scheduler.step()
+        
+        epoch_time = time.time() - start_time
+        if self.local_rank == 0:
+            self.logger.info(f"Training epoch {self.current_epoch} completed in {epoch_time:.2f}s")
+        
+        return dict(epoch_metrics)
     
-    def validate(self) -> Dict[str, float]:
-        """Validate the model."""
+    def validate_epoch(self) -> Dict[str, float]:
+        """Validate for one epoch."""
         self.model.eval()
         
-        val_losses = {'total': 0.0, 'segmentation': 0.0, 'object_existence': 0.0}
-        val_metrics = {'dice': 0.0, 'iou': 0.0}
+        epoch_metrics = defaultdict(float)
+        num_batches = len(self.val_dataloader)
         
-        num_batches = len(self.val_loader)
+        start_time = time.time()
         
         with torch.no_grad():
-            for batch_idx, batch in enumerate(tqdm(self.val_loader, desc="Validation", disable=self.local_rank != 0)):
-                try:
-                    # Move batch to device
-                    batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v 
-                            for k, v in batch.items()}
-                    
-                    # Forward pass
-                    outputs = self.model(
-                        {"image": batch['image'], "text": batch['text']},
-                        mode="eval"
-                    )
-                    
-                    # Compute loss
-                    loss_dict = self.criterion(outputs, batch)
-                    
-                    # Compute metrics
-                    pred_masks = outputs['predictions']['pred_gmasks']
-                    gt_masks = batch['mask']
-                    
-                    batch_metrics = self.metrics.compute_batch_metrics(pred_masks, gt_masks)
-                    
-                    # Update validation metrics
-                    for key in val_metrics:
-                        val_metrics[key] += batch_metrics[key]
-                    
-                    # Update validation losses
-                    for key in val_losses:
-                        if key in loss_dict:
-                            val_losses[key] += loss_dict[key].item()
-                            
-                except Exception as e:
-                    print(f"Error in validation batch {batch_idx}: {e}")
-                    if self.world_size > 1:
-                        dist.barrier()
-                    continue
+            for batch_idx, batch in enumerate(self.val_dataloader):
+                # Move batch to device
+                batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
+                
+                # Forward pass
+                with autocast(enabled=self.use_amp):
+                    outputs = self.model(batch)
+                    loss_dict = self.loss_fn(outputs, batch)
+                
+                # Update metrics
+                predictions = outputs.get('pred_gmasks', outputs.get('predictions', {}).get('pred_gmasks'))
+                if predictions is None:
+                    self.logger.warning("No predictions found in model output")
+                    predictions = torch.zeros_like(batch['mask'])
+                
+                batch_metrics = self.metrics.compute_batch_metrics(predictions, batch['mask'])
+                
+                # Accumulate metrics
+                for key, value in loss_dict.items():
+                    if torch.is_tensor(value):
+                        epoch_metrics[f'val_{key}_loss'] += value.item()
+                    else:
+                        epoch_metrics[f'val_{key}_loss'] += value
+                
+                for key, value in batch_metrics.items():
+                    epoch_metrics[f'val_{key}_score'] += value
         
-        # Synchronize validation metrics
-        if self.world_size > 1:
-            self._synchronize_metrics(val_losses, val_metrics, num_batches)
-        else:
-            # Average metrics across validation set
-            for key in val_losses:
-                val_losses[key] /= num_batches
-            for key in val_metrics:
-                val_metrics[key] /= num_batches
+        # Average metrics over batches
+        for key in epoch_metrics:
+            epoch_metrics[key] /= num_batches
         
-        return {**val_losses, **val_metrics}
+        epoch_time = time.time() - start_time
+        if self.local_rank == 0:
+            self.logger.info(f"Validation epoch {self.current_epoch} completed in {epoch_time:.2f}s")
+        
+        return dict(epoch_metrics)
     
-    def save_checkpoint(self, is_best: bool = False):
-        """Save model checkpoint."""
-        if self.local_rank != 0:
-            return
-            
+    def train(self, num_epochs: int):
+        """Main training loop."""
+        if self.local_rank == 0:
+            self.logger.info(f"Starting main training loop for {num_epochs} epochs")
+        
+        try:
+            for epoch in range(num_epochs):
+                self.current_epoch = epoch
+                
+                # Set sampler epoch for distributed training
+                if hasattr(self.train_dataloader, 'sampler') and hasattr(self.train_dataloader.sampler, 'set_epoch'):
+                    self.train_dataloader.sampler.set_epoch(epoch)
+                
+                # Train epoch
+                train_metrics = self.train_epoch()
+                
+                # Validate epoch
+                val_metrics = self.validate_epoch()
+                
+                # Combine metrics
+                all_metrics = {**train_metrics, **val_metrics}
+                
+                # Log metrics
+                if self.local_rank == 0:
+                    self._log_epoch_metrics(all_metrics)
+                
+                # Save checkpoint
+                if self.local_rank == 0:
+                    save_interval = self.config['training'].get('save_every_n_epochs', 1)
+                    monitor_metric = self.config['training'].get('monitor_metric', 'val_dice_score')
+                    monitor_mode = self.config['training'].get('monitor_mode', 'max')
+                    
+                    # Get the current value of the monitored metric
+                    current_metric = val_metrics.get(monitor_metric, float('-inf') if monitor_mode == 'max' else float('inf'))
+                    
+                    # Check if current metric is better than best
+                    if monitor_mode == 'max':
+                        is_best = current_metric > self.best_metric
+                    else:  # monitor_mode == 'min'
+                        is_best = current_metric < self.best_metric
+                    
+                    if is_best:
+                        self.best_metric = current_metric
+                    
+                    # Save if it's the right interval AND if it's the best model
+                    if (epoch + 1) % save_interval == 0 and is_best:
+                        self.save_checkpoint(epoch, all_metrics)
+                
+                # Synchronize processes
+                if self.world_size > 1:
+                    dist.barrier()
+        
+        except Exception as e:
+            if self.local_rank == 0:
+                self.logger.error(f"Training failed: {e}")
+            raise e
+    
+    def _log_epoch_metrics(self, metrics: Dict[str, float]):
+        """Log metrics for the current epoch."""
+        # Log to console
+        metric_str = " | ".join([f"{k}: {v:.4f}" for k, v in metrics.items()])
+        self.logger.info(f"Epoch {self.current_epoch} - {metric_str}")
+        
+        try:
+            mlflow.log_metrics(metrics, step=self.current_epoch)
+        except Exception as e:
+            self.logger.warning(f"Failed to log metrics to MLflow: {e}")
+    
+    def save_checkpoint(self, epoch: int, metrics: Dict[str, float]):
+        """Save training checkpoint."""
+        # Get the underlying model (unwrap DDP if necessary)
+        model_to_save = self.model.module if hasattr(self.model, 'module') else self.model
+        
         checkpoint = {
-            'epoch': self.epoch,
-            'step': self.step,
-            'model_state_dict': self.model.state_dict(),
+            'epoch': epoch,
+            'model_state_dict': model_to_save.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
             'scheduler_state_dict': self.scheduler.state_dict(),
-            'best_val_dice': self.best_val_dice,
-            'config': self.config
+            'metrics': metrics,
+            'config': self.config,
+            'global_step': self.global_step,
+            'best_metric': self.best_metric
         }
         
-        # Save regular checkpoint
-        checkpoint_dir = self.config['training']['checkpoint_dir']
-        os.makedirs(checkpoint_dir, exist_ok=True)
+        if self.use_amp and self.scaler is not None:
+            checkpoint['scaler_state_dict'] = self.scaler.state_dict()
         
-        checkpoint_path = os.path.join(checkpoint_dir, f"checkpoint_epoch_{self.epoch}.pt")
+        # Save
+        checkpoint_path = self.checkpoint_dir / f"checkpoint_epoch_{epoch}.pt"
         torch.save(checkpoint, checkpoint_path)
-        
-        # Save best model
-        if is_best:
-            best_path = os.path.join(checkpoint_dir, "best_model.pt")
-            torch.save(checkpoint, best_path)
-            
-        print(f"Checkpoint saved to {checkpoint_path}")
+        self.logger.info(f"Checkpoint saved: {checkpoint_path} on epoch {epoch}")
+
     
     def load_checkpoint(self, checkpoint_path: str):
-        """Load model checkpoint."""
+        """Load training checkpoint for resuming training."""
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
         
-        self.model.load_state_dict(checkpoint['model_state_dict'])
+        # Load model state
+        model_to_load = self.model.module if hasattr(self.model, 'module') else self.model
+        model_to_load.load_state_dict(checkpoint['model_state_dict'])
+        
+        # Load optimizer and scheduler
         self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         
-        self.epoch = checkpoint['epoch']
-        self.step = checkpoint['step']
-        self.best_val_dice = checkpoint['best_val_dice']
+        # Load training state
+        self.current_epoch = checkpoint['epoch'] + 1
+        self.global_step = checkpoint['global_step']
+        self.best_metric = checkpoint['best_metric']
         
-        print(f"Checkpoint loaded from {checkpoint_path}")
-    
-    def train(self):
-        """Main training loop."""
-        max_epochs = self.config['training']['max_epochs']
+        # Load scaler if using mixed precision
+        if self.use_amp and self.scaler is not None and 'scaler_state_dict' in checkpoint:
+            self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
         
-        for epoch in range(self.epoch, max_epochs):
-            self.epoch = epoch
-            
-            # Set epoch for distributed sampler
-            if hasattr(self.train_loader.sampler, 'set_epoch'):
-                self.train_loader.sampler.set_epoch(epoch)
-            
-            try:
-                # Training
-                train_metrics = self.train_epoch()
-                
-                # Validation
-                val_metrics = self.validate()
-                
-                # Check for best model
-                is_best = val_metrics['dice'] > self.best_val_dice
-                if is_best:
-                    self.best_val_dice = val_metrics['dice']
-                
-                # Save checkpoint
-                if (epoch + 1) % self.config['training']['save_every'] == 0:
-                    self.save_checkpoint(is_best=is_best)
-                
-                # Logging
-                if self.local_rank == 0:
-                    print(f"\nEpoch {epoch}:")
-                    print(f"  Train - Loss: {train_metrics['total']:.4f}, Dice: {train_metrics['dice']:.4f}")
-                    print(f"  Val   - Loss: {val_metrics['total']:.4f}, Dice: {val_metrics['dice']:.4f}")
-                    print(f"  Best Val Dice: {self.best_val_dice:.4f}")
-                    print(f"  Learning Rate: {self.optimizer.param_groups[0]['lr']:.2e}")
-                
-            except Exception as e:
-                print(f"Error in epoch {epoch}: {e}")
-                if self.world_size > 1:
-                    print("Attempting to synchronize processes...")
-                    try:
-                        dist.barrier()
-                    except:
-                        print("Failed to synchronize, continuing...")
+        self.logger.info(f"Checkpoint loaded from {checkpoint_path}")
+        self.logger.info(f"Resuming from epoch {self.current_epoch}, global step {self.global_step}")

@@ -1,240 +1,273 @@
 """
-Main training script for fine-tuning MedImageParse3D on bone segmentation.
-Supports multi-node, multi-GPU training with FSDP.
+Main training script for MedImageParse3D bone segmentation fine-tuning.
 """
 
 import os
 import sys
-import time
 import argparse
 import yaml
 import torch
 import torch.distributed as dist
-from torch.utils.data import random_split
-import subprocess
-
-def install_detectron2():
-    """Install detectron2 at runtime to avoid environment build issues."""
-    try:
-        import detectron2
-        print("✅ Detectron2 already available")
-        return
-    except ImportError:
-        pass
-    
-    # Only install on rank 0 to avoid conflicts
-    if int(os.environ.get('RANK', 0)) == 0:
-        print("📦 Installing detectron2...")
-        try:
-            subprocess.check_call([
-                sys.executable, "-m", "pip", "install", "--no-cache-dir",
-                "git+https://github.com/MaureenZOU/detectron2-xyz.git@42121d75e10d9f858f3a91b6a39f5722c02868f0"
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-            print("✅ Detectron2 installed successfully")
-        except subprocess.CalledProcessError as e:
-            print(f"❌ Failed to install detectron2: {e}")
-            sys.exit(1)
-    
-    # Wait for rank 0 to finish installation
-    if 'WORLD_SIZE' in os.environ and int(os.environ['WORLD_SIZE']) > 1:
-        # Simple barrier - wait a bit for installation to complete
-        time.sleep(30)
-
-# Install detectron2 before other imports that depend on it
-install_detectron2()
-
-# Import dependencies (no more sys.path manipulation needed)
-from dataset import TotalSegKSHDataset
-from model import MedImageParse3DFinetune
-from trainer import FinetuneTrainer
-from MedImageParse3d.modeling.seem import SEEMModel
-import hydra
-from hydra.core.global_hydra import GlobalHydra
+import logging
+import mlflow
+from pathlib import Path
+from typing import Dict
 
 
-def load_config(config_path: str) -> dict:
-    """Load training configuration."""
+# Add MedImageParse3d to path
+sys.path.append(os.path.join(os.path.dirname(__file__), 'MedImageParse3d'))
+
+from dataset import create_dataloaders
+from model import create_ft_model
+from trainer import Trainer
+
+
+def initialize_distributed_backend() -> tuple[int, int, int]:
+    """Initialize distributed backend and return rank information."""
+    if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
+        rank = int(os.environ['RANK'])
+        local_rank = int(os.environ['LOCAL_RANK'])
+        
+        # Initialize distributed training backend
+        dist.init_process_group(
+            backend='nccl',
+            init_method='env://'
+        )
+        
+        # Get world_size from torch distributed after initialization
+        world_size = dist.get_world_size()
+        
+        # Set CUDA device for this process (only backend setup, no model movement)
+        torch.cuda.set_device(local_rank)
+        return local_rank, world_size, rank
+    else:
+        # Single GPU training
+        return 0, 1, 0
+
+
+def load_config(config_path: str) -> Dict:
+    """Load configuration from YAML file."""
     with open(config_path, 'r') as f:
         config = yaml.safe_load(f)
     return config
 
+def setup_device(local_rank: int) -> torch.device:
+    """Setup device according to availability (device is already set by distributed backend)."""
+    print("CUDA available: ", torch.cuda.is_available(), "Devices available: ", torch.cuda.device_count())
+    
+    if torch.cuda.is_available():
+        device = torch.device(type="cuda", index=local_rank)
+        # Note: torch.cuda.set_device() already called by initialize_distributed_backend()
+    else:
+        device = torch.device("cpu")
+    
+    print("Device: ", device)
+    return device
 
-def setup_distributed():
-    """Setup distributed training environment."""
-    # Get environment variables set by AzureML
-    local_rank = int(os.environ.get('LOCAL_RANK', 0))
-    world_size = int(os.environ.get('WORLD_SIZE', 1))
-    rank = int(os.environ.get('RANK', 0))
+def validate_config(config: Dict) -> None:
+    """Validate configuration to catch issues early."""
+    required_keys = [
+        'model.num_bone_classes',
+        'model.freeze_components',
+        'dataset.data_path',
+        'training.batch_size',
+        'training.max_epochs'
+    ]
     
-    if world_size > 1:
-        # Only initialize if not already initialized (AzureML's torchrun does this)
-        if not dist.is_initialized():
-            dist.init_process_group(
-                backend='nccl',
-                init_method='env://',
-                world_size=world_size,
-                rank=rank
-            )
-        torch.cuda.set_device(local_rank)
+    for key in required_keys:
+        keys = key.split('.')
+        current = config
+        try:
+            for k in keys:
+                current = current[k]
+        except KeyError:
+            raise ValueError(f"Missing required configuration key: {key}")
     
-    return local_rank, world_size, rank
+    # Validate specific values
+    if config['model']['num_bone_classes'] <= 0:
+        raise ValueError("num_bone_classes must be positive")
+    
+    if not os.path.exists(config['dataset']['data_path']):
+        raise ValueError(f"Data path does not exist: {config['dataset']['data_path']}")
+    
+def _flatten(d, parent=''):
+    out = {}
+    for k, v in d.items():
+        key = f"{parent}.{k}" if parent else k
+        if isinstance(v, dict):
+            out.update(_flatten(v, key))
+        else:
+            out[key] = v
+    return out
 
-
-def create_model(config: dict, checkpoint_path: str = None) -> MedImageParse3DFinetune:
-    """Create and initialize the fine-tuning model."""
-    
-    # Initialize Hydra for loading the base model
-    GlobalHydra.instance().clear()
-    
-    # Use absolute path for configs with initialize_config_dir
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    config_path = os.path.join(current_dir, "MedImageParse3d/configs")
-    
-    hydra.initialize_config_dir(config_dir=config_path, job_name="finetune", version_base="1.1")
-    cfg = hydra.compose(config_name="seem_model")
-    
-    # Create base model
-    base_model = hydra.utils.instantiate(cfg, _convert_="object")
-    
-    # Load pretrained weights
-    if checkpoint_path:
-        base_model.load_pretrained(checkpoint_path)
-    
-    # Create fine-tuning model
-    finetune_model = MedImageParse3DFinetune(
-        base_model=base_model,
-        num_bone_classes=config['model']['num_bone_classes'],
-        freeze_components=config['model'].get('freeze_components', [])
-    )
-    
-    return finetune_model
-
-
-def create_datasets(config: dict):
-    """Create training and validation datasets efficiently."""
-    
-    dataset_config = config['dataset']
-    
-    # Create training dataset (with augmentation)
-    train_full_dataset = TotalSegKSHDataset(
-        data_path=dataset_config['data_path'],
-        image_size=dataset_config['image_size'],
-        slice_sampling=dataset_config['slice_sampling'],
-        num_slices_per_volume=dataset_config['num_slices_per_volume'],
-        augment=True,  # Always augment for training set
-        modality=dataset_config['modality']
-    )
-    
-    # Create validation dataset (without augmentation)
-    val_full_dataset = TotalSegKSHDataset(
-        data_path=dataset_config['data_path'],
-        image_size=dataset_config['image_size'],
-        slice_sampling="center",  # Use center slices for validation
-        num_slices_per_volume=dataset_config['num_slices_per_volume'],
-        augment=False,  # No augmentation for validation
-        modality=dataset_config['modality']
-    )
-    
-    # Split indices instead of creating datasets twice
-    total_size = len(train_full_dataset)
-    val_size = int(total_size * dataset_config['val_split'])
-    train_size = total_size - val_size
-    
-    # Create random indices for splitting
-    indices = list(range(total_size))
-    torch.manual_seed(dataset_config['seed'])
-    shuffled_indices = torch.randperm(total_size).tolist()
-    
-    train_indices = shuffled_indices[:train_size]
-    val_indices = shuffled_indices[train_size:]
-    
-    # Create subset datasets
-    train_dataset = torch.utils.data.Subset(train_full_dataset, train_indices)
-    val_dataset = torch.utils.data.Subset(val_full_dataset, val_indices)
-    
-    return train_dataset, val_dataset
+def create_model(config: Dict, checkpoint_path: str):
+    """Create and initialize the refactored fine-tuned model."""
+    try:
+        logging.info("Creating refactored fine-tuned model architecture...")
+        
+        # Create the new fine-tuned model
+        model = create_ft_model(config, checkpoint_path)
+        
+        logging.info("✅ Fine-tuned model created successfully")
+        return model
+        
+    except Exception as e:
+        logging.error(f"Failed to create model: {e}")
+        logging.error(f"Error type: {type(e).__name__}")
+        logging.error("Model creation failed. Exiting...")
+        
+        # Re-raise the exception to be handled by the caller
+        raise RuntimeError(f"Model creation failed: {e}") from e
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Fine-tune MedImageParse3D for bone segmentation')
+    """Main training function"""
+    parser = argparse.ArgumentParser(description="MedImageParse3D Bone Segmentation Fine-tuning")
     parser.add_argument('--config', type=str, required=True, help='Path to config file')
-    parser.add_argument('--checkpoint', type=str, help='Path to pretrained checkpoint')
-    parser.add_argument('--resume', type=str, help='Path to resume training from')
-    parser.add_argument('--data_path', type=str, help='Override dataset path')
-    parser.add_argument('--output_dir', type=str, help='Override output directory')
-    parser.add_argument('--run_name', type=str, help='Override logging run name')
+    parser.add_argument('--data_path', type=str, required=True, help='Path to dataset')
+    parser.add_argument('--checkpoint', type=str, required=True, help='Path to checkpoint file')
+    parser.add_argument('--output_dir', type=str, required=True, help='Output directory')
     
     args = parser.parse_args()
     
-    # Setup distributed training
-    local_rank, world_size, global_rank = setup_distributed()
-    
-    # Load configuration
+    # Load and validate configuration
     config = load_config(args.config)
+    config['dataset']['data_path'] = args.data_path
+    validate_config(config)
     
-    # Override config with command line arguments
-    if args.data_path:
-        config['dataset']['data_path'] = args.data_path
-    if args.output_dir:
-        config['training']['checkpoint_dir'] = args.output_dir
+    # Make scheduler t-max equal max epochs
+    config['training']['scheduler']['T_max'] = config['training']['max_epochs']
+
+    # Setup distributed backend
+    local_rank, world_size, global_rank = initialize_distributed_backend()
+
+    # Setup logging for AzureML with better visibility
+    # Configure root logger to ensure all logs are captured
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
     
-    # Print job name info for logging purposes
-    if args.run_name:
+    # Remove existing handlers to avoid conflicts
+    for handler in root_logger.handlers[:]:
+        root_logger.removeHandler(handler)
+    
+    # Create console handler with formatting
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
+    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    console_handler.setFormatter(formatter)
+    root_logger.addHandler(console_handler)
+    
+    # Ensure all relevant loggers use this configuration
+    logging.getLogger('__main__').setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
+    logging.getLogger('train').setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
+    
+    # Force flush for AzureML
+    sys.stdout.flush()
+    sys.stderr.flush()
+
+    # Log config params with MLFlow
+    for section in ["training","model", "loss"]:
+        if section in config:
+            for k, v in _flatten(config.get(section, {}), parent=section).items():
+                # Truncate long values to fit MLflow's 250 char limit
+                if isinstance(v, (list, dict)):
+                    v = str(v)[:247] + "..." if len(str(v)) > 250 else str(v)
+                elif isinstance(v, str) and len(v) > 250:
+                    v = v[:247] + "..."
+                mlflow.log_param(k, v)
+    
+    try:
+          
+        # Setup device (backend already initialized, just get device reference)
+        device = setup_device(local_rank)
+        
+        # Create output subdirectories
+        output_dir = Path(args.output_dir)
+        model_dir = output_dir / "model"
+        evaluation_dir = output_dir / "evaluation"
+        
+        # Create directories if they don't exist (only on main process)
         if local_rank == 0:
-            print(f"Job name: {args.run_name}")
-    elif 'AZUREML_JOB_NAME' in os.environ:
+            model_dir.mkdir(parents=True, exist_ok=True)
+            evaluation_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Override config with remaining CLI arguments and directory paths
+        config['training']['checkpoint_dir'] = str(model_dir)
+        config['training']['evaluation_dir'] = str(evaluation_dir)
+        
+               
+        # Create model using refactored fine-tuning architecture
         if local_rank == 0:
-            print(f"AzureML job name: {os.environ['AZUREML_JOB_NAME']}")
-    
-    # Print configuration on main process
-    if local_rank == 0:
-        print("Training Configuration:")
-        print(yaml.dump(config, default_flow_style=False, indent=2))
-        print(f"Distributed training: {world_size} processes")
-        print(f"Local rank: {local_rank}, Global rank: {global_rank}")
-    
-    # Create model
-    checkpoint_path = args.checkpoint or config['model'].get('pretrained_checkpoint')
-    model = create_model(config, checkpoint_path)
-    
-    if local_rank == 0:
-        total_params = sum(p.numel() for p in model.parameters())
-        trainable_params = model.get_trainable_parameters()
-        print(f"Total parameters: {total_params:,}")
-        print(f"Trainable parameters: {trainable_params:,}")
-        print(f"Percentage trainable: {100 * trainable_params / total_params:.2f}%")
-    
-    # Create datasets
-    train_dataset, val_dataset = create_datasets(config)
-    
-    if local_rank == 0:
-        print(f"Training samples: {len(train_dataset)}")
-        print(f"Validation samples: {len(val_dataset)}")
-    
-    # Create trainer
-    trainer = FinetuneTrainer(
-        model=model,
-        train_dataset=train_dataset,
-        val_dataset=val_dataset,
-        config=config,
-        local_rank=local_rank,
-        world_size=world_size
-    )
-    
-    # Resume training if specified
-    if args.resume:
-        trainer.load_checkpoint(args.resume)
+            logging.info("Creating model...")
+        
+        model = create_model(config, args.checkpoint)
+        model.to(device)
+        
         if local_rank == 0:
-            print(f"Resumed training from {args.resume}")
-    
-    # Start training
-    if local_rank == 0:
-        print("Starting training...")
-    
-    trainer.train()
-    
-    if local_rank == 0:
-        print("Training completed!")
+            trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            total_params = sum(p.numel() for p in model.parameters())
+            logging.info("✅ Model created successfully!")
+            logging.info(f"Total parameters: {total_params:,}")
+            logging.info(f"Trainable parameters: {trainable_params:,}")
+            logging.info(f"Model moved to device: {device}")
+            logging.info(f"Checkpoint loaded from: {args.checkpoint}")
+        
+        # Create dataloaders
+        if local_rank == 0:
+            logging.info(f"Creating dataloaders with split configuration: train={config['dataset']['train_split']:.1%}, val={config['dataset']['val_split']:.1%}, test={config['dataset']['test_split']:.1%}")
+        
+        train_loader, val_loader, test_loader = create_dataloaders(
+            data_path=config['dataset']['data_path'],
+            config=config,
+            world_size=world_size,
+            rank=global_rank
+        )
+        
+        if local_rank == 0:
+            train_samples = len(train_loader.dataset) if hasattr(train_loader.dataset, '__len__') else 'Unknown'
+            val_samples = len(val_loader.dataset) if hasattr(val_loader.dataset, '__len__') else 'Unknown'
+            test_samples = len(test_loader.dataset) if hasattr(test_loader.dataset, '__len__') else 'Unknown'
+            logging.info("Dataloaders created successfully:")
+            logging.info(f"\nTrain: {len(train_loader)} batches, {train_samples} samples\nVal: {len(val_loader)} batches, {val_samples} samples\nTest: {len(test_loader)} batches, {test_samples} samples")
+            logging.info(f"Batch size: {config['training']['batch_size']}")
+        
+        # Create trainer (no checkpoint loading needed - weights loaded during model creation)
+        trainer = Trainer(
+            model=model,
+            train_dataloader=train_loader,
+            val_dataloader=val_loader,
+            config=config,
+            local_rank=local_rank,
+            world_size=world_size,
+        )      
+        
+        # Start training
+        if local_rank == 0:
+            logging.info("Starting training...")
+        
+        trainer.train(config['training']['max_epochs'])
+        
+        if local_rank == 0:
+            logging.info("Training completed successfully!")
+            
+    except Exception as e:
+        if local_rank == 0:
+            logging.error(f"Training failed: {e}", exc_info=True)
+        raise
+    finally:
+        # Cleanup Hydra (like the base model does)
+        try:
+            from hydra.core.global_hydra import GlobalHydra
+            GlobalHydra.instance().clear()
+        except:
+            pass
+        
+        # Cleanup distributed training
+        if world_size > 1:
+            try:
+                dist.destroy_process_group()
+            except:
+                pass
 
 
 if __name__ == "__main__":

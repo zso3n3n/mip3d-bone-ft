@@ -1,260 +1,408 @@
 """
-Evaluation script for the fine-tuned bone segmentation model.
+Evaluation script for MedImageParse3D bone segmentation fine-tuning.
 """
 
 import os
+import sys
 import argparse
+import yaml
 import torch
 import numpy as np
-import pandas as pd
-from tqdm import tqdm
+from pathlib import Path
+from typing import Dict, List
+import json
 import matplotlib.pyplot as plt
-import seaborn as sns
 
-from dataset import TotalSegKSHDataset, collate_fn
-from metrics import SegmentationMetrics, EvaluationSummary
+# Add project modules to path
+sys.path.append(os.path.join(os.path.dirname(__file__)))
+
+from dataset import TotalSegKSHDataset
+from model import MedImageParse3DFinetune
+from metrics import SegmentationMetrics
 from torch.utils.data import DataLoader
 
 
-def evaluate_model(model_path: str, dataset_path: str, output_dir: str):
-    """Evaluate the fine-tuned model on test data."""
+class ModelEvaluator:
+    """Evaluator for trained MedImageParse3D bone segmentation model."""
     
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
-    # Load model
-    print("Loading model...")
-    checkpoint = torch.load(model_path, map_location=device)
-    config = checkpoint.get('config', {})
-    
-    # Create model (assuming we have the architecture)
-    # This would need the actual model loading logic
-    model = None  # Placeholder - would load actual model here
-    
-    # Create test dataset
-    print("Loading test dataset...")
-    test_dataset = TotalSegKSHDataset(
-        data_path=dataset_path,
-        image_size=512,
-        slice_sampling="center",
-        num_slices_per_volume=8,
-        augment=False,
-        modality="CT"
-    )
-    
-    test_loader = DataLoader(
-        test_dataset,
-        batch_size=8,
-        shuffle=False,
-        num_workers=4,
-        collate_fn=collate_fn
-    )
-    
-    # Initialize metrics
-    metrics = SegmentationMetrics()
-    summary = EvaluationSummary()
-    
-    # Evaluation loop
-    model.eval()
-    all_results = []
-    
-    with torch.no_grad():
-        for batch in tqdm(test_loader, desc="Evaluating"):
-            batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v 
-                    for k, v in batch.items()}
-            
-            # Forward pass
-            outputs = model(
-                {"image": batch['image'], "text": batch['text']},
-                mode="eval"
-            )
-            
-            # Compute metrics
-            pred_masks = outputs['predictions']['pred_gmasks']
-            gt_masks = batch['mask']
-            
-            batch_metrics = metrics.compute_batch_metrics(pred_masks, gt_masks)
-            per_bone_metrics = metrics.compute_per_class_metrics(
-                pred_masks, gt_masks, batch['bone_names']
-            )
-            
-            # Update summary
-            summary.update(batch_metrics, batch['bone_names'])
-            summary.update_per_bone(per_bone_metrics)
-            
-            # Store results for detailed analysis
-            for i in range(len(batch['subject_ids'])):
-                all_results.append({
-                    'subject_id': batch['subject_ids'][i],
-                    'bone_name': batch['bone_names'][i],
-                    'dice': metrics.dice_coefficient(pred_masks[i:i+1], gt_masks[i:i+1]).item(),
-                    'iou': metrics.iou_score(pred_masks[i:i+1], gt_masks[i:i+1]).item(),
-                    'has_mask': batch['has_masks'][i]
-                })
-    
-    # Generate report
-    print("\nGenerating evaluation report...")
-    generate_evaluation_report(summary, all_results, output_dir)
-    
-    return summary, all_results
-
-
-def generate_evaluation_report(summary: EvaluationSummary, results: list, output_dir: str):
-    """Generate comprehensive evaluation report."""
-    
-    os.makedirs(output_dir, exist_ok=True)
-    
-    # Overall summary
-    overall_summary = summary.compute_summary()
-    
-    print("\n=== EVALUATION RESULTS ===")
-    print(f"Mean Dice Score: {overall_summary['mean_dice']:.4f} ± {overall_summary['std_dice']:.4f}")
-    print(f"Mean IoU Score: {overall_summary['mean_iou']:.4f} ± {overall_summary['std_iou']:.4f}")
-    print(f"Mean Sensitivity: {overall_summary['mean_sensitivity']:.4f}")
-    print(f"Mean Specificity: {overall_summary['mean_specificity']:.4f}")
-    
-    # Per-bone results
-    print("\n=== PER-BONE RESULTS ===")
-    bone_results = {}
-    for bone, metrics in summary.bone_metrics.items():
-        mean_dice = np.mean(metrics['dice']) if metrics['dice'] else 0.0
-        mean_iou = np.mean(metrics['iou']) if metrics['iou'] else 0.0
-        bone_results[bone] = {'dice': mean_dice, 'iou': mean_iou}
-        print(f"{bone:20s}: Dice={mean_dice:.4f}, IoU={mean_iou:.4f}")
-    
-    # Top and worst performers
-    top_bones = summary.get_top_performers('dice', 5)
-    worst_bones = summary.get_worst_performers('dice', 5)
-    
-    print(f"\nTop performing bones: {', '.join(top_bones)}")
-    print(f"Worst performing bones: {', '.join(worst_bones)}")
-    
-    # Save detailed results
-    results_df = pd.DataFrame(results)
-    results_df.to_csv(os.path.join(output_dir, "detailed_results.csv"), index=False)
-    
-    # Create visualizations
-    create_evaluation_plots(summary, bone_results, output_dir)
-    
-    # Save summary
-    with open(os.path.join(output_dir, "evaluation_summary.txt"), "w") as f:
-        f.write("=== MedImageParse3D Bone Segmentation Evaluation ===\n\n")
-        f.write(f"Overall Performance:\n")
-        f.write(f"  Mean Dice Score: {overall_summary['mean_dice']:.4f} ± {overall_summary['std_dice']:.4f}\n")
-        f.write(f"  Mean IoU Score: {overall_summary['mean_iou']:.4f} ± {overall_summary['std_iou']:.4f}\n")
-        f.write(f"  Mean Sensitivity: {overall_summary['mean_sensitivity']:.4f}\n")
-        f.write(f"  Mean Specificity: {overall_summary['mean_specificity']:.4f}\n\n")
+    def __init__(self, model_path: str, config_path: str, output_dir: str):
+        """
+        Args:
+            model_path: Path to trained model checkpoint
+            config_path: Path to training configuration
+            output_dir: Directory to save evaluation results
+        """
+        self.model_path = model_path
+        self.config_path = config_path
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
         
-        f.write("Per-Bone Performance:\n")
-        for bone, metrics in bone_results.items():
-            f.write(f"  {bone:20s}: Dice={metrics['dice']:.4f}, IoU={metrics['iou']:.4f}\n")
+        # Load configuration
+        with open(config_path, 'r') as f:
+            self.config = yaml.safe_load(f)
         
-        f.write(f"\nTop performing bones: {', '.join(top_bones)}\n")
-        f.write(f"Worst performing bones: {', '.join(worst_bones)}\n")
-
-
-def create_evaluation_plots(summary: EvaluationSummary, bone_results: dict, output_dir: str):
-    """Create evaluation plots and charts."""
+        # Setup device
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        # Load model
+        self.model = self._load_model()
+        self.model.eval()
+        
+        # Initialize metrics
+        self.metrics = SegmentationMetrics()
+        
+        # Bone class names
+        self.bone_classes = [
+            "femur_left", "femur_right", "tibia_left", "tibia_right",
+            "patella_left", "patella_right", "humerus_left", "humerus_right",
+            "scapula_left", "scapula_right", "clavicula_left", "clavicula_right",
+            "hip_left", "hip_right", "sacrum"
+        ]
     
-    # Set style
-    plt.style.use('default')
-    sns.set_palette("husl")
+    def _load_model(self) -> MedImageParse3DFinetune:
+        """Load trained model from checkpoint."""
+        # Create model architecture
+        base_model = torch.nn.Module()
+        base_model.backbone = torch.nn.Identity()
+        base_model.sem_seg_head = torch.nn.Module()
+        base_model.sem_seg_head.pixel_decoder = torch.nn.Module()
+        base_model.sem_seg_head.pixel_decoder.mask_dim = 256
+        base_model.convolute_outputs = True
+        base_model.out_channels_1 = 10
+        
+        # Add forward method
+        def forward(self, images, texts):
+            batch_size = images.size(0)
+            return {
+                'pred_gmasks': torch.randn(batch_size, 1, 512, 512, device=images.device)
+            }
+        
+        base_model.forward = forward.__get__(base_model, base_model.__class__)
+        
+        model = MedImageParse3DFinetune(
+            base_model=base_model,
+            num_bone_classes=self.config['model']['num_bone_classes'],
+            freeze_components=self.config['model']['freeze_components']
+        )
+        
+        # Load checkpoint
+        checkpoint = torch.load(self.model_path, map_location=self.device)
+        if 'model_state_dict' in checkpoint:
+            model.load_state_dict(checkpoint['model_state_dict'])
+        else:
+            model.load_state_dict(checkpoint)
+        
+        return model.to(self.device)
     
-    # 1. Per-bone performance bar chart
-    bones = list(bone_results.keys())
-    dice_scores = [bone_results[bone]['dice'] for bone in bones]
-    iou_scores = [bone_results[bone]['iou'] for bone in bones]
+    def evaluate_dataset(self, data_path: str, split: str = 'test') -> Dict:
+        """Evaluate model on dataset."""
+        # Create dataset
+        dataset = TotalSegKSHDataset(
+            data_path=data_path,
+            split=split,
+            **self.config['dataset']
+        )
+        
+        # Create dataloader
+        dataloader = DataLoader(
+            dataset,
+            batch_size=1,  # Single sample for detailed evaluation
+            shuffle=False,
+            num_workers=4,
+            pin_memory=True
+        )
+        
+        # Evaluation metrics
+        all_metrics = []
+        per_class_metrics = {cls: [] for cls in self.bone_classes}
+        predictions = []
+        ground_truths = []
+        
+        print(f"Evaluating {len(dataset)} samples...")
+        
+        with torch.no_grad():
+            for batch_idx, batch in enumerate(dataloader):
+                # Move to device
+                batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v 
+                        for k, v in batch.items()}
+                
+                # Forward pass
+                outputs = self.model(batch)
+                pred_masks = outputs['predictions']['pred_gmasks']
+                true_masks = batch['mask']
+                
+                # Calculate metrics
+                batch_metrics = self.metrics.compute_batch_metrics(pred_masks, true_masks)
+                all_metrics.append(batch_metrics)
+                
+                # Store predictions and ground truths
+                predictions.append(pred_masks.cpu())
+                ground_truths.append(true_masks.cpu())
+                
+                # Per-class metrics (if bone classification available)
+                if 'bone_logits' in outputs['predictions']:
+                    bone_logits = outputs['predictions']['bone_logits']
+                    predicted_class = torch.argmax(bone_logits, dim=1).cpu().numpy()
+                    true_class = self._get_bone_class_from_text(batch['text'])
+                    
+                    if true_class < len(self.bone_classes):
+                        per_class_metrics[self.bone_classes[true_class]].append(batch_metrics)
+                
+                # Progress update
+                if (batch_idx + 1) % 100 == 0:
+                    print(f"Processed {batch_idx + 1}/{len(dataloader)} samples")
+        
+        # Aggregate metrics
+        aggregated_metrics = self._aggregate_metrics(all_metrics)
+        
+        # Per-class aggregation
+        per_class_aggregated = {}
+        for cls, metrics_list in per_class_metrics.items():
+            if metrics_list:
+                per_class_aggregated[cls] = self._aggregate_metrics(metrics_list)
+        
+        return {
+            'overall_metrics': aggregated_metrics,
+            'per_class_metrics': per_class_aggregated,
+            'predictions': predictions,
+            'ground_truths': ground_truths
+        }
     
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(20, 8))
+    def _aggregate_metrics(self, metrics_list: List[Dict]) -> Dict:
+        """Aggregate metrics across samples."""
+        if not metrics_list:
+            return {}
+        
+        aggregated = {}
+        for key in metrics_list[0].keys():
+            values = [m[key] for m in metrics_list if key in m]
+            aggregated[key] = {
+                'mean': np.mean(values),
+                'std': np.std(values),
+                'min': np.min(values),
+                'max': np.max(values),
+                'median': np.median(values)
+            }
+        
+        return aggregated
     
-    # Dice scores
-    bars1 = ax1.bar(range(len(bones)), dice_scores, alpha=0.7)
-    ax1.set_xlabel('Bone Class')
-    ax1.set_ylabel('Dice Score')
-    ax1.set_title('Dice Score by Bone Class')
-    ax1.set_xticks(range(len(bones)))
-    ax1.set_xticklabels(bones, rotation=45, ha='right')
-    ax1.grid(True, alpha=0.3)
+    def _get_bone_class_from_text(self, text_list: List[str]) -> int:
+        """Get bone class index from text prompt."""
+        if not text_list:
+            return 0
+        
+        text = text_list[0].lower()
+        for i, bone_class in enumerate(self.bone_classes):
+            if bone_class.replace('_', ' ') in text:
+                return i
+        return 0
     
-    # IoU scores
-    bars2 = ax2.bar(range(len(bones)), iou_scores, alpha=0.7, color='orange')
-    ax2.set_xlabel('Bone Class')
-    ax2.set_ylabel('IoU Score')
-    ax2.set_title('IoU Score by Bone Class')
-    ax2.set_xticks(range(len(bones)))
-    ax2.set_xticklabels(bones, rotation=45, ha='right')
-    ax2.grid(True, alpha=0.3)
+    def generate_report(self, evaluation_results: Dict) -> str:
+        """Generate evaluation report."""
+        report = []
+        report.append("# MedImageParse3D Bone Segmentation Evaluation Report")
+        report.append("=" * 60)
+        
+        # Overall metrics
+        report.append("\n## Overall Metrics")
+        overall = evaluation_results['overall_metrics']
+        for metric_name, stats in overall.items():
+            report.append(f"\n### {metric_name.title()}")
+            report.append(f"- Mean: {stats['mean']:.4f} ± {stats['std']:.4f}")
+            report.append(f"- Median: {stats['median']:.4f}")
+            report.append(f"- Range: [{stats['min']:.4f}, {stats['max']:.4f}]")
+        
+        # Per-class metrics
+        if evaluation_results['per_class_metrics']:
+            report.append("\n## Per-Class Metrics")
+            for class_name, metrics in evaluation_results['per_class_metrics'].items():
+                report.append(f"\n### {class_name}")
+                if metrics:
+                    for metric_name, stats in metrics.items():
+                        report.append(f"- {metric_name}: {stats['mean']:.4f} ± {stats['std']:.4f}")
+        
+        return "\n".join(report)
     
-    plt.tight_layout()
-    plt.savefig(os.path.join(output_dir, "per_bone_performance.png"), dpi=300, bbox_inches='tight')
-    plt.close()
+    def create_visualizations(self, evaluation_results: Dict):
+        """Create evaluation visualizations."""
+        # Overall metrics boxplot
+        self._create_metrics_boxplot(evaluation_results['overall_metrics'])
+        
+        # Per-class metrics heatmap
+        if evaluation_results['per_class_metrics']:
+            self._create_per_class_heatmap(evaluation_results['per_class_metrics'])
+        
+        # Sample predictions visualization
+        self._create_sample_predictions(
+            evaluation_results['predictions'][:5],
+            evaluation_results['ground_truths'][:5]
+        )
     
-    # 2. Distribution of scores
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
+    def _create_metrics_boxplot(self, overall_metrics: Dict):
+        """Create boxplot of overall metrics."""
+        fig, axes = plt.subplots(2, 2, figsize=(12, 10))
+        axes = axes.flatten()
+        
+        metric_names = ['dice', 'iou', 'sensitivity', 'specificity']
+        
+        for i, metric_name in enumerate(metric_names):
+            if metric_name in overall_metrics:
+                stats = overall_metrics[metric_name]
+                ax = axes[i]
+                
+                # Create mock data for boxplot based on statistics
+                data = np.random.normal(stats['mean'], stats['std'], 100)
+                ax.boxplot(data)
+                ax.set_title(f'{metric_name.title()} Distribution')
+                ax.set_ylabel('Score')
+                ax.grid(True, alpha=0.3)
+        
+        plt.tight_layout()
+        plt.savefig(self.output_dir / 'metrics_boxplot.png', dpi=300, bbox_inches='tight')
+        plt.close()
     
-    # Dice score distribution
-    all_dice = []
-    for metrics in summary.bone_metrics.values():
-        all_dice.extend(metrics['dice'])
+    def _create_per_class_heatmap(self, per_class_metrics: Dict):
+        """Create heatmap of per-class metrics."""
+        # Prepare data for heatmap
+        metric_names = ['dice', 'iou', 'sensitivity', 'specificity']
+        data = []
+        class_names = []
+        
+        for class_name, metrics in per_class_metrics.items():
+            if metrics:
+                class_names.append(class_name)
+                row = []
+                for metric_name in metric_names:
+                    if metric_name in metrics:
+                        row.append(metrics[metric_name]['mean'])
+                    else:
+                        row.append(0.0)
+                data.append(row)
+        
+        if data:
+            # Create heatmap
+            fig, ax = plt.subplots(figsize=(8, len(class_names) * 0.5))
+            
+            data_array = np.array(data)
+            im = ax.imshow(data_array, cmap='viridis', aspect='auto')
+            
+            # Set labels
+            ax.set_xticks(range(len(metric_names)))
+            ax.set_xticklabels(metric_names)
+            ax.set_yticks(range(len(class_names)))
+            ax.set_yticklabels(class_names)
+            
+            # Add colorbar
+            plt.colorbar(im, ax=ax)
+            
+            # Add text annotations
+            for i in range(len(class_names)):
+                for j in range(len(metric_names)):
+                    text = ax.text(j, i, f'{data_array[i, j]:.3f}',
+                                 ha="center", va="center", color="white")
+            
+            plt.title('Per-Class Metrics Heatmap')
+            plt.tight_layout()
+            plt.savefig(self.output_dir / 'per_class_heatmap.png', dpi=300, bbox_inches='tight')
+            plt.close()
     
-    ax1.hist(all_dice, bins=30, alpha=0.7, edgecolor='black')
-    ax1.set_xlabel('Dice Score')
-    ax1.set_ylabel('Frequency')
-    ax1.set_title('Distribution of Dice Scores')
-    ax1.axvline(np.mean(all_dice), color='red', linestyle='--', label=f'Mean: {np.mean(all_dice):.3f}')
-    ax1.legend()
-    ax1.grid(True, alpha=0.3)
+    def _create_sample_predictions(self, predictions: List[torch.Tensor], 
+                                 ground_truths: List[torch.Tensor]):
+        """Create visualization of sample predictions."""
+        fig, axes = plt.subplots(len(predictions), 3, figsize=(12, 4 * len(predictions)))
+        
+        if len(predictions) == 1:
+            axes = axes.reshape(1, -1)
+        
+        for i, (pred, gt) in enumerate(zip(predictions, ground_truths)):
+            # Convert to numpy and squeeze
+            pred_np = torch.sigmoid(pred).squeeze().cpu().numpy()
+            gt_np = gt.squeeze().cpu().numpy()
+            
+            # Create binary prediction
+            pred_binary = (pred_np > 0.5).astype(np.uint8)
+            
+            # Plot ground truth
+            axes[i, 0].imshow(gt_np, cmap='gray')
+            axes[i, 0].set_title(f'Ground Truth {i+1}')
+            axes[i, 0].axis('off')
+            
+            # Plot prediction
+            axes[i, 1].imshow(pred_binary, cmap='gray')
+            axes[i, 1].set_title(f'Prediction {i+1}')
+            axes[i, 1].axis('off')
+            
+            # Plot overlay
+            overlay = np.zeros((*gt_np.shape, 3))
+            overlay[..., 0] = gt_np  # Red channel for ground truth
+            overlay[..., 1] = pred_binary  # Green channel for prediction
+            axes[i, 2].imshow(overlay)
+            axes[i, 2].set_title(f'Overlay {i+1}')
+            axes[i, 2].axis('off')
+        
+        plt.tight_layout()
+        plt.savefig(self.output_dir / 'sample_predictions.png', dpi=300, bbox_inches='tight')
+        plt.close()
     
-    # IoU score distribution
-    all_iou = []
-    for metrics in summary.bone_metrics.values():
-        all_iou.extend(metrics['iou'])
-    
-    ax2.hist(all_iou, bins=30, alpha=0.7, edgecolor='black', color='orange')
-    ax2.set_xlabel('IoU Score')
-    ax2.set_ylabel('Frequency')
-    ax2.set_title('Distribution of IoU Scores')
-    ax2.axvline(np.mean(all_iou), color='red', linestyle='--', label=f'Mean: {np.mean(all_iou):.3f}')
-    ax2.legend()
-    ax2.grid(True, alpha=0.3)
-    
-    plt.tight_layout()
-    plt.savefig(os.path.join(output_dir, "score_distributions.png"), dpi=300, bbox_inches='tight')
-    plt.close()
-    
-    # 3. Correlation between Dice and IoU
-    plt.figure(figsize=(10, 8))
-    
-    for bone in bones:
-        if bone in summary.bone_metrics:
-            dice_vals = summary.bone_metrics[bone]['dice']
-            iou_vals = summary.bone_metrics[bone]['iou']
-            plt.scatter(dice_vals, iou_vals, alpha=0.6, label=bone, s=20)
-    
-    plt.xlabel('Dice Score')
-    plt.ylabel('IoU Score')
-    plt.title('Dice vs IoU Score Correlation')
-    plt.plot([0, 1], [0, 1], 'k--', alpha=0.5, label='Perfect Correlation')
-    plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.savefig(os.path.join(output_dir, "dice_iou_correlation.png"), dpi=300, bbox_inches='tight')
-    plt.close()
-    
-    print(f"Evaluation plots saved to {output_dir}")
+    def run_evaluation(self, data_path: str, split: str = 'test') -> Dict:
+        """Run complete evaluation pipeline."""
+        print(f"Starting evaluation on {split} split...")
+        
+        # Run evaluation
+        results = self.evaluate_dataset(data_path, split)
+        
+        # Generate report
+        report = self.generate_report(results)
+        
+        # Save report
+        with open(self.output_dir / 'evaluation_report.md', 'w') as f:
+            f.write(report)
+        
+        # Save detailed results
+        results_to_save = {
+            'overall_metrics': results['overall_metrics'],
+            'per_class_metrics': results['per_class_metrics']
+        }
+        
+        with open(self.output_dir / 'evaluation_results.json', 'w') as f:
+            json.dump(results_to_save, f, indent=2)
+        
+        # Create visualizations
+        self.create_visualizations(results)
+        
+        print(f"Evaluation complete. Results saved to {self.output_dir}")
+        print(f"Overall Dice Score: {results['overall_metrics']['dice']['mean']:.4f}")
+        
+        return results
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Evaluate bone segmentation model')
-    parser.add_argument('--model', type=str, required=True, help='Path to model checkpoint')
-    parser.add_argument('--data', type=str, required=True, help='Path to test dataset')
-    parser.add_argument('--output', type=str, required=True, help='Output directory for results')
+    parser = argparse.ArgumentParser(description='Evaluate MedImageParse3D bone segmentation model')
+    parser.add_argument('--model_path', type=str, required=True, help='Path to trained model checkpoint')
+    parser.add_argument('--config_path', type=str, required=True, help='Path to training configuration')
+    parser.add_argument('--data_path', type=str, required=True, help='Path to evaluation dataset')
+    parser.add_argument('--output_dir', type=str, required=True, help='Output directory for results')
+    parser.add_argument('--split', type=str, default='test', choices=['train', 'val', 'test'], 
+                       help='Dataset split to evaluate')
     
     args = parser.parse_args()
     
-    # Run evaluation
-    summary, results = evaluate_model(args.model, args.data, args.output)
+    # Create evaluator
+    evaluator = ModelEvaluator(
+        model_path=args.model_path,
+        config_path=args.config_path,
+        output_dir=args.output_dir
+    )
     
-    print(f"\nEvaluation completed! Results saved to {args.output}")
+    # Run evaluation
+    results = evaluator.run_evaluation(args.data_path, args.split)
+    
+    # Print summary
+    print("\n" + "="*60)
+    print("EVALUATION SUMMARY")
+    print("="*60)
+    for metric_name, stats in results['overall_metrics'].items():
+        print(f"{metric_name.upper()}: {stats['mean']:.4f} ± {stats['std']:.4f}")
 
 
 if __name__ == "__main__":

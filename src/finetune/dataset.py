@@ -1,270 +1,477 @@
 """
-Dataset class for TotalSegmentator KSH (Knee, Shoulder, Hip) bone segmentation fine-tuning.
-Handles 3D CT volumes with individual bone masks and text prompts.
+Dataset implementation for TotalSegmentator KSH bone segmentation fine-tuning.
+
+This module uses nibabel for NIfTI file handling and scipy for medical image transforms,
+eliminating the need for torchvision which caused PIL/libtiff dependency issues.
 """
 
 import os
 import glob
-import re
-import nibabel as nib
+import logging
 import numpy as np
 import torch
-from torch.utils.data import Dataset
-from typing import List, Dict, Tuple
+import nibabel as nib
+from torch.utils.data import Dataset, DataLoader
+from typing import Dict, List, Optional, Tuple
 import random
 from scipy.ndimage import rotate, zoom
-from skimage import transform
+from skimage.transform import resize
+
+
+class MedicalTransforms:
+    """Medical imaging transforms using nibabel and scipy - no torchvision dependency."""
+    
+    @staticmethod
+    def normalize_intensity(volume, percentiles=(1, 99)):
+        """Normalize volume intensity using percentile clipping."""
+        valid_voxels = volume[volume > 0]
+        if len(valid_voxels) > 0:
+            p_low, p_high = np.percentile(valid_voxels, percentiles)
+            volume = np.clip(volume, p_low, p_high)
+            return (volume - p_low) / (p_high - p_low + 1e-8)
+        return volume
+    
+    @staticmethod
+    def resize_volume(volume, target_shape, order=1):
+        """Resize volume to target shape using scipy zoom."""
+        zoom_factors = [t/s for t, s in zip(target_shape, volume.shape)]
+        return zoom(volume, zoom_factors, order=order)
+    
+    @staticmethod
+    def random_rotation_2d(image, mask, max_angle=10):
+        """Apply random 2D rotation to image and mask."""
+        if random.random() > 0.5:
+            angle = random.uniform(-max_angle, max_angle)
+            rotated_image = rotate(image, angle, reshape=False, order=1)
+            rotated_mask = rotate(mask, angle, reshape=False, order=0)
+            return rotated_image, rotated_mask
+        return image, mask
+    
+    @staticmethod
+    def random_flip_2d(image, mask, probability=0.5):
+        """Apply random horizontal flip to image and mask."""
+        if random.random() < probability:
+            return np.fliplr(image), np.fliplr(mask)
+        return image, mask
+    
+    @staticmethod
+    def random_scaling(image, mask, scale_range=(0.9, 1.1), target_size=512):
+        """Apply random scaling with crop/pad to maintain size."""
+        if random.random() > 0.5:
+            scale = random.uniform(*scale_range)
+            scaled_image = zoom(image, scale, order=1)
+            scaled_mask = zoom(mask, scale, order=0)
+            
+            # Resize back to target size
+            scaled_image = resize(scaled_image, (target_size, target_size), 
+                                order=1, preserve_range=True)
+            scaled_mask = resize(scaled_mask, (target_size, target_size), 
+                               order=0, preserve_range=True)
+            return scaled_image, scaled_mask
+        return image, mask
+    
+    @staticmethod
+    def random_intensity_adjustment(image, intensity_range=(0.9, 1.1)):
+        """Apply random intensity adjustment."""
+        if random.random() > 0.5:
+            factor = random.uniform(*intensity_range)
+            return np.clip(image * factor, 0, 1)
+        return image
+    
+    @staticmethod
+    def add_gaussian_noise(image, noise_std=0.01):
+        """Add Gaussian noise for augmentation."""
+        if random.random() > 0.5:
+            noise = np.random.normal(0, noise_std, image.shape)
+            return np.clip(image + noise, 0, 1)
+        return image
+    
+    @staticmethod
+    def to_tensor(array):
+        """Convert numpy array to PyTorch tensor."""
+        if isinstance(array, np.ndarray):
+            return torch.from_numpy(array.copy()).float()
+        return array
 
 
 class TotalSegKSHDataset(Dataset):
-    """Dataset for fine-tuning MedImageParse3D on bone segmentation."""
+    """Dataset for TotalSegmentator KSH bone segmentation."""
     
     def __init__(
-        self, 
+        self,
         data_path: str,
+        split: str = "train",
         image_size: int = 512,
-        slice_sampling: str = "random",  # "random", "all", "center"
-        num_slices_per_volume: int = 16,
-        augment: bool = True,
-        modality: str = "CT"
+        slice_thickness: int = 1,
+        intensity_clip_percentiles: Tuple[float, float] = (0.5, 99.5),
+        augmentation: Optional[Dict] = None,
+        bone_classes: Optional[Dict] = None,
+        text_prompts: Optional[Dict] = None,
+        train_split: float = 0.8,     # Will be overridden by config
+        val_split: float = 0.1,       # Will be overridden by config
+        test_split: float = 0.1,      # Will be overridden by config
+        seed: int = 42                # Will be overridden by config
     ):
         """
         Args:
-            data_path: Path to the dataset directory containing subject folders
-            image_size: Target image size for training
-            slice_sampling: How to sample slices from 3D volume
-            num_slices_per_volume: Number of slices to sample per volume
-            augment: Whether to apply data augmentation
-            modality: Image modality (CT/MRI)
+            data_path: Path to the TotalSegmentator KSH dataset
+            split: Dataset split ('train', 'val', 'test')
+            image_size: Target image size (512x512)
+            slice_thickness: Slice thickness for 3D to 2D conversion
+            intensity_clip_percentiles: Intensity clipping percentiles
+            augmentation: Data augmentation parameters
+            bone_classes: Bone class definitions
+            text_prompts: Text prompts for each bone class
+            train_split: Training split ratio (from config.yaml)
+            val_split: Validation split ratio (from config.yaml)
+            test_split: Test split ratio (from config.yaml)
+            seed: Random seed for reproducible splits (from config.yaml)
         """
         self.data_path = data_path
+        self.split = split
         self.image_size = image_size
-        self.slice_sampling = slice_sampling
-        self.num_slices_per_volume = num_slices_per_volume
-        self.augment = augment
-        self.modality = modality
+        self.slice_thickness = slice_thickness
+        self.intensity_clip_percentiles = intensity_clip_percentiles
+        self.augmentation = augmentation or {}
+        self.bone_classes = bone_classes or {}
+        self.text_prompts = text_prompts or {}
         
-        # Define target bones for KSH (Knee, Shoulder, Hip)
-        self.target_bones = {
-            # Hip bones
-            'femur_left', 'femur_right', 'hip_left', 'hip_right', 'sacrum',
-            # Knee bones  
-            'tibia_left', 'tibia_right', 'fibula_left', 'fibula_right', 
-            'patella_left', 'patella_right',
-            # Shoulder bones
-            'humerus_left', 'humerus_right', 'scapula_left', 'scapula_right',
-            'clavicula_left', 'clavicula_right'
-        }
+        # Initialize medical transforms
+        self.transforms = MedicalTransforms()
         
-        self.samples = self._load_dataset()
+        # Set random seed for reproducible splits
+        random.seed(seed)
+        np.random.seed(seed)
         
-    def _load_dataset(self) -> List[Dict]:
-        """Load dataset samples from the directory structure."""
+        # Validate split percentages
+        split_sum = train_split + val_split + test_split
+        if abs(split_sum - 1.0) > 1e-6:
+            raise ValueError(f"Split percentages must sum to 1.0, got {split_sum:.6f}")
+        
+        if train_split <= 0 or val_split <= 0:
+            raise ValueError("Train and validation splits must be > 0")
+        
+        if test_split < 0:
+            raise ValueError("Test split must be >= 0")
+                
+        # Load and split data
+        self.samples = self._load_samples()
+        self._split_data(train_split, val_split, test_split)
+        
+        # Create augmentation transforms
+        self._setup_augmentations()
+            
+    def _load_samples(self) -> List[Dict]:
+        """Load all image-mask pairs from the dataset."""
         samples = []
         
-        subject_dirs = glob.glob(os.path.join(self.data_path, "s*"))
+        # Find all subject directories
+        subject_dirs = []
+        for root, dirs, files in os.walk(self.data_path):
+            if any(f.endswith('image.nii.gz') for f in files):
+                subject_dirs.append(root)
+        
         for subject_dir in subject_dirs:
-            subject_id = os.path.basename(subject_dir)
-            image_path = os.path.join(subject_dir, "image.nii.gz")
+            subject_name = os.path.basename(subject_dir)
             
-            if not os.path.exists(image_path):
+            # Find image file
+            image_files = glob.glob(os.path.join(subject_dir, 'image.nii.gz'))
+            if not image_files:
                 continue
-                
-            # Find all mask files for target bones
-            mask_files = glob.glob(os.path.join(subject_dir, "*_mask.nii.gz"))
+            
+            image_path = image_files[0]
+            
+            # Find all mask files
+            mask_files = glob.glob(os.path.join(subject_dir, '*_mask.nii.gz'))
             
             for mask_file in mask_files:
-                bone_name = self._extract_bone_name(mask_file)
-                if bone_name in self.target_bones:
-                    # Generate text prompt from bone name
-                    text_prompt = self._bone_name_to_text(bone_name)
-                    
+                # Extract bone name from filename
+                mask_name = os.path.basename(mask_file).replace('_mask.nii.gz', '')
+                
+                # Check if this bone is in our target classes
+                text_prompt = None
+                for bone_key, prompt in self.text_prompts.items():
+                    if bone_key in mask_name:
+                        text_prompt = prompt
+                        break
+                
+                if text_prompt:
                     samples.append({
-                        'subject_id': subject_id,
                         'image_path': image_path,
                         'mask_path': mask_file,
-                        'bone_name': bone_name,
-                        'text_prompt': text_prompt
+                        'bone_name': mask_name,
+                        'text_prompt': text_prompt,
+                        'subject_id': subject_name
                     })
         
-        print(f"Loaded {len(samples)} samples from {len(subject_dirs)} subjects")
         return samples
     
-    def _extract_bone_name(self, mask_path: str) -> str:
-        """Extract bone name from mask filename."""
-        filename = os.path.basename(mask_path)
-        # Remove _mask.nii.gz suffix
-        bone_name = filename.replace("_mask.nii.gz", "")
-        return bone_name
-    
-    def _bone_name_to_text(self, bone_name: str) -> str:
-        """Convert bone name to natural language prompt."""
-        # Replace underscores with spaces and clean up
-        text = bone_name.replace("_", " ")
+    def _split_data(self, train_split: float, val_split: float, test_split: float):
+        """Split data into train/val/test sets."""
+        # Group samples by subject to ensure no subject leakage
+        subject_samples = {}
+        for sample in self.samples:
+            subject_id = sample['subject_id']
+            if subject_id not in subject_samples:
+                subject_samples[subject_id] = []
+            subject_samples[subject_id].append(sample)
+                
+        # Split subjects
+        subjects = list(subject_samples.keys())
+        random.shuffle(subjects)
         
-        # Map specific bone names to better descriptions
-        bone_mappings = {
-            "clavicula": "clavicle",
-            "femur": "femur bone",
-            "tibia": "tibia bone", 
-            "fibula": "fibula bone",
-            "humerus": "humerus bone",
-            "scapula": "scapula bone",
-            "patella": "patella bone",
-            "sacrum": "sacrum bone",
-            "hip": "hip bone"
-        }
+        n_train = int(len(subjects) * train_split)
+        n_val = int(len(subjects) * val_split)
         
-        for old, new in bone_mappings.items():
-            text = text.replace(old, new)
-            
-        return text
-    
-    def _load_nifti(self, path: str) -> np.ndarray:
-        """Load NIfTI file and return numpy array."""
-        nii = nib.load(path)
-        return nii.get_fdata().astype(np.float32)
-    
-    def _preprocess_image(self, image: np.ndarray) -> np.ndarray:
-        """Preprocess CT image with intensity normalization."""
-        if self.modality == "CT":
-            # CT-specific preprocessing
-            lower_bound, upper_bound = -1024, 1024
-            image = np.clip(image, lower_bound, upper_bound)
-            image = (image - lower_bound) / (upper_bound - lower_bound) * 255.0
+        train_subjects = subjects[:n_train]
+        val_subjects = subjects[n_train:n_train + n_val]
+        
+        # Only create test split if test_split > 0
+        if test_split > 0.0:
+            test_subjects = subjects[n_train + n_val:]
         else:
-            # General preprocessing for other modalities
-            lower_bound = 0
-            upper_bound = np.percentile(image[image > 0], 99.9)
-            image = np.clip(image, lower_bound, upper_bound)
-            image = (image - lower_bound) / (upper_bound - lower_bound) * 255.0
-            
-        return image.astype(np.float32)
+            test_subjects = []
+                
+        # Filter samples based on split
+        if self.split == 'train':
+            target_subjects = train_subjects
+        elif self.split == 'val':
+            target_subjects = val_subjects
+        elif self.split == 'test':
+            target_subjects = test_subjects
+        else:
+            raise ValueError(f"Unknown split: {self.split}")
+        
+        self.samples = [
+            sample for sample in self.samples
+            if sample['subject_id'] in target_subjects
+        ]
     
-    def _get_slices(self, volume: np.ndarray, mask: np.ndarray) -> Tuple[List[int], bool]:
-        """Get slice indices based on sampling strategy."""
-        z_dim = volume.shape[2]
+    def _setup_augmentations(self):
+        """Setup data augmentation transforms."""
+        if self.split != 'train':
+            return
         
-        # Find slices with mask content
-        mask_slices = []
-        for z in range(z_dim):
-            if np.any(mask[:, :, z]):
-                mask_slices.append(z)
-        
-        has_mask = len(mask_slices) > 0
-        
-        if self.slice_sampling == "random":
-            if has_mask and len(mask_slices) >= self.num_slices_per_volume:
-                # Sample from slices with mask content
-                selected_slices = random.sample(mask_slices, self.num_slices_per_volume)
-            else:
-                # Fallback to random sampling across all slices
-                selected_slices = random.sample(range(z_dim), 
-                                              min(self.num_slices_per_volume, z_dim))
-        elif self.slice_sampling == "center":
-            center_z = z_dim // 2
-            half_range = self.num_slices_per_volume // 2
-            start_z = max(0, center_z - half_range)
-            end_z = min(z_dim, center_z + half_range)
-            selected_slices = list(range(start_z, end_z))
-        else:  # "all"
-            selected_slices = list(range(z_dim))
-            
-        return selected_slices, has_mask
+        self.rotation_range = self.augmentation.get('rotation_range', 10)
+        self.scaling_range = self.augmentation.get('scaling_range', [0.9, 1.1])
+        self.intensity_range = self.augmentation.get('intensity_range', [0.9, 1.1])
+        self.elastic_deformation = self.augmentation.get('elastic_deformation', True)
+        self.flip_probability = self.augmentation.get('flip_probability', 0.5)
     
-    def _augment_slice(self, image_slice: np.ndarray, mask_slice: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Apply data augmentation to image and mask slice."""
-        if not self.augment:
-            return image_slice, mask_slice
-            
-        # Random rotation (-15 to 15 degrees)
-        if random.random() > 0.5:
-            angle = random.uniform(-15, 15)
-            image_slice = rotate(image_slice, angle, reshape=False, mode='constant', cval=0)
-            mask_slice = rotate(mask_slice, angle, reshape=False, mode='constant', cval=0)
+    def _load_and_preprocess_image(self, image_path: str) -> np.ndarray:
+        """Load and preprocess CT image using nibabel."""
+        # Load NIfTI image
+        nii_img = nib.load(image_path)
+        image_data = nii_img.get_fdata()
         
-        # Random scaling (0.9 to 1.1)
-        if random.random() > 0.5:
-            scale = random.uniform(0.9, 1.1)
-            image_slice = zoom(image_slice, scale, mode='constant', cval=0)
-            mask_slice = zoom(mask_slice, scale, mode='constant', cval=0)
-            
-            # Crop or pad to original size
-            h, w = image_slice.shape
-            if h != self.image_size or w != self.image_size:
-                image_slice = transform.resize(image_slice, (self.image_size, self.image_size), 
-                                             preserve_range=True, anti_aliasing=True)
-                mask_slice = transform.resize(mask_slice, (self.image_size, self.image_size), 
-                                            preserve_range=True, anti_aliasing=False)
+        # Use our medical transforms for intensity normalization
+        image_data = self.transforms.normalize_intensity(
+            image_data, 
+            percentiles=self.intensity_clip_percentiles
+        )
         
-        # Random intensity adjustment
-        if random.random() > 0.5:
-            intensity_factor = random.uniform(0.8, 1.2)
-            image_slice = np.clip(image_slice * intensity_factor, 0, 255)
-            
-        return image_slice.astype(np.float32), (mask_slice > 0.5).astype(np.float32)
+        return image_data
+    
+    def _load_and_preprocess_mask(self, mask_path: str) -> np.ndarray:
+        """Load and preprocess segmentation mask."""
+        nii_mask = nib.load(mask_path)
+        mask_data = nii_mask.get_fdata()
+        
+        # Convert to binary mask
+        mask_data = (mask_data > 0).astype(np.uint8)
+        
+        return mask_data
+    
+    def _pad_to_square(self, image: np.ndarray) -> np.ndarray:
+        """Pad image to square shape."""
+        height, width = image.shape[:2]
+        max_dim = max(height, width)
+        
+        if len(image.shape) == 3:
+            padded = np.zeros((max_dim, max_dim, image.shape[2]), dtype=image.dtype)
+            h_pad = (max_dim - height) // 2
+            w_pad = (max_dim - width) // 2
+            padded[h_pad:h_pad + height, w_pad:w_pad + width] = image
+        else:
+            padded = np.zeros((max_dim, max_dim), dtype=image.dtype)
+            h_pad = (max_dim - height) // 2
+            w_pad = (max_dim - width) // 2
+            padded[h_pad:h_pad + height, w_pad:w_pad + width] = image
+        
+        return padded
+    
+    def _extract_2d_slices(self, volume: np.ndarray) -> List[np.ndarray]:
+        """Extract 2D slices from 3D volume."""
+        slices = []
+        for i in range(0, volume.shape[2], self.slice_thickness):
+            if i + self.slice_thickness <= volume.shape[2]:
+                if self.slice_thickness == 1:
+                    slice_2d = volume[:, :, i]
+                else:
+                    slice_2d = np.mean(volume[:, :, i:i + self.slice_thickness], axis=2)
+                slices.append(slice_2d)
+        return slices
+    
+    def _apply_augmentations(self, image: np.ndarray, mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Apply data augmentations to image and mask using medical transforms."""
+        if self.split != 'train':
+            return image, mask
+        
+        # Apply medical transforms for data augmentation
+        image, mask = self.transforms.random_rotation_2d(
+            image, mask, max_angle=self.rotation_range
+        )
+        
+        image, mask = self.transforms.random_scaling(
+            image, mask, 
+            scale_range=self.scaling_range,
+            target_size=self.image_size
+        )
+        
+        image = self.transforms.random_intensity_adjustment(
+            image, intensity_range=self.intensity_range
+        )
+        
+        image, mask = self.transforms.random_flip_2d(
+            image, mask, probability=self.flip_probability
+        )
+        
+        # Add some noise for robustness
+        image = self.transforms.add_gaussian_noise(image, noise_std=0.01)
+        
+        return image, mask
+    
+    def _convert_to_rgb(self, image: np.ndarray) -> np.ndarray:
+        """Convert grayscale image to RGB."""
+        if len(image.shape) == 2:
+            # Convert to RGB by replicating the channel
+            rgb_image = np.stack([image, image, image], axis=2)
+        else:
+            rgb_image = image
+        return rgb_image
     
     def __len__(self) -> int:
         return len(self.samples)
     
-    def __getitem__(self, idx: int) -> Dict:
-        """Get a training sample."""
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = self.samples[idx]
         
-        # Load image and mask
-        image_volume = self._load_nifti(sample['image_path'])
-        mask_volume = self._load_nifti(sample['mask_path'])
+        # Load image and mask using nibabel
+        image_3d = self._load_and_preprocess_image(sample['image_path'])
+        mask_3d = self._load_and_preprocess_mask(sample['mask_path'])
         
-        # Preprocess image
-        image_volume = self._preprocess_image(image_volume)
+        # Extract 2D slices
+        image_slices = self._extract_2d_slices(image_3d)
+        mask_slices = self._extract_2d_slices(mask_3d)
         
-        # Get slice indices
-        slice_indices, has_mask = self._get_slices(image_volume, mask_volume)
+        # Randomly select one slice for training
+        slice_idx = random.randint(0, len(image_slices) - 1)
+        image_2d = image_slices[slice_idx]
+        mask_2d = mask_slices[slice_idx]
         
-        # Sample a single slice for this iteration
-        slice_idx = random.choice(slice_indices) if slice_indices else 0
-        
-        image_slice = image_volume[:, :, slice_idx]
-        mask_slice = mask_volume[:, :, slice_idx]
+        # Pad to square
+        image_2d = self._pad_to_square(image_2d)
+        mask_2d = self._pad_to_square(mask_2d)
         
         # Resize to target size
-        image_slice = transform.resize(image_slice, (self.image_size, self.image_size), 
-                                     preserve_range=True, anti_aliasing=True)
-        mask_slice = transform.resize(mask_slice, (self.image_size, self.image_size), 
-                                    preserve_range=True, anti_aliasing=False)
+        image_2d = resize(image_2d, (self.image_size, self.image_size), order=1, preserve_range=True)
+        mask_2d = resize(mask_2d, (self.image_size, self.image_size), order=0, preserve_range=True)
         
-        # Apply augmentation
-        image_slice, mask_slice = self._augment_slice(image_slice, mask_slice)
+        # Apply augmentations using medical transforms
+        image_2d, mask_2d = self._apply_augmentations(image_2d, mask_2d)
         
-        # Convert to RGB (required by model)
-        image_rgb = np.stack([image_slice, image_slice, image_slice], axis=2)
+        # Convert to RGB for model compatibility
+        image_rgb = self._convert_to_rgb(image_2d)
         
-        # Convert to tensors
-        image_tensor = torch.from_numpy(image_rgb).permute(2, 0, 1).float() / 255.0
-        mask_tensor = torch.from_numpy(mask_slice).unsqueeze(0).float()
+        # Convert to tensors using medical transforms
+        image_tensor = self.transforms.to_tensor(image_rgb).permute(2, 0, 1)
+        mask_tensor = self.transforms.to_tensor(mask_2d).unsqueeze(0)
         
         return {
             'image': image_tensor,
             'mask': mask_tensor,
             'text': sample['text_prompt'],
-            'subject_id': sample['subject_id'],
             'bone_name': sample['bone_name'],
-            'has_mask': has_mask,
-            'slice_idx': slice_idx
+            'subject_id': sample['subject_id']
         }
 
 
-def collate_fn(batch: List[Dict]) -> Dict:
-    """Custom collate function for batching."""
-    images = torch.stack([item['image'] for item in batch])
-    masks = torch.stack([item['mask'] for item in batch])
-    texts = [item['text'] for item in batch]
+def create_dataloaders(
+    data_path: str,
+    config: Dict,
+    world_size: int = 1,
+    rank: int = 0
+) -> Tuple[DataLoader, DataLoader, DataLoader]:
+    """Create train, validation, and test dataloaders."""
+
+    # Extract dataset config and remove data_path to avoid conflicts
+    dataset_config = config['dataset'].copy()
+    dataset_config.pop('data_path', None)  # Remove data_path from config to avoid conflict
     
-    return {
-        'image': images,
-        'mask': masks, 
-        'text': texts,
-        'subject_ids': [item['subject_id'] for item in batch],
-        'bone_names': [item['bone_name'] for item in batch],
-        'has_masks': [item['has_mask'] for item in batch]
-    }
+    # Create train and val datasets
+    train_dataset = TotalSegKSHDataset(
+        data_path=data_path,
+        split='train',
+        **dataset_config
+    )
+    
+    val_dataset = TotalSegKSHDataset(
+        data_path=data_path,
+        split='val',
+        **dataset_config
+    )
+    
+    # Only create test dataset if test_split > 0
+    test_split = dataset_config.get('test_split', 0.0)
+    if test_split > 0.0:
+        test_dataset = TotalSegKSHDataset(
+            data_path=data_path,
+            split='test',
+            **dataset_config
+        )
+    else:
+        # Create empty test dataset for consistency
+        test_dataset = TotalSegKSHDataset(
+            data_path=data_path,
+            split='test',
+            **dataset_config
+        )
+    
+    # Create samplers for distributed training
+    train_sampler = None
+    val_sampler = None
+    test_sampler = None
+    
+    if world_size > 1:
+        from torch.utils.data.distributed import DistributedSampler
+        train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank)
+        val_sampler = DistributedSampler(val_dataset, num_replicas=world_size, rank=rank)
+        if len(test_dataset) > 0:  # Only create test sampler if there are test samples
+            test_sampler = DistributedSampler(test_dataset, num_replicas=world_size, rank=rank)
+    
+    # Create dataloaders
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=config['training']['batch_size'],
+        sampler=train_sampler,
+        shuffle=(train_sampler is None),
+        **config['data_loading']
+    )
+    
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=config['training']['batch_size'],
+        sampler=val_sampler,
+        shuffle=False,
+        **config['data_loading']
+    )
+    
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=config['training']['batch_size'],
+        sampler=test_sampler,
+        shuffle=False,
+        **config['data_loading']
+    )
+    
+    return train_loader, val_loader, test_loader

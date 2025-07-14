@@ -1,74 +1,127 @@
-# Training configuration for MedImageParse3D bone segmentation fine-tuning
+# MedImageParse3D Bone Segmentation Fine-tuning Configuration
 
-# Model configuration
-model:
-  num_bone_classes: 17 
-  freeze_components: ['backbone']  # ['backbone', 'text_encoder', 'pixel_decoder']
-  pretrained_checkpoint: null  # Will be provided via command line
-
-# Dataset configuration
-dataset:
-  data_path: null  # Will be provided via command line
-  image_size: 512  
-  slice_sampling: "random"  # ['random', 'center', 'all']
-  num_slices_per_volume: 128 
-  modality: "CT" 
-  val_split: 0.2 
-  seed: 123
-
-# Training configuration
 training:
+  # Core training parameters
   max_epochs: 1
-  batch_size: 2  # Per GPU batch size
-  gradient_accumulation_steps: 8  # To maintain effective batch size
-  num_workers: 4  # Increased for better data loading throughput
-  max_grad_norm: 1.0 
-  save_every: 5  # Save checkpoint every N epochs
-  checkpoint_dir: null  # Will be provided via command line
-
-# Optimizer configuration
-optimizer:
-  type: "adamw"
-  learning_rates:
-    backbone: 1e-5
-    head: 1e-4
-    text_encoder: 5e-6
-    new_components: 1e-3
-  weight_decay: 0.01
-  betas: [0.9, 0.999]
-
-# Learning rate scheduler
-scheduler:
-  type: "cosine"
-  min_lr: 1e-7
-  step_per_batch: false
-
-# Loss configuration
-loss:
-  weights:
-    segmentation: 1.0
-    object_existence: 0.1
-    bone_classification: 0.1  # Weight for bone classification loss (0.0 to disable)
+  batch_size: 12
+  accumulate_grad_batches: 1
   
-  # Note: Only parameters for the selected 'type' are used
-  segmentation:
-    type: "combo"  # 'combo', 'dice', 'focal', 'tversky'
-    dice_weight: 0.5
-    focal_weight: 0.3
-    tversky_weight: 0.2
-    focal_alpha: 1.0
-    focal_gamma: 2.0
-    tversky_alpha: 0.3  # Weight for false positives
-    tversky_beta: 0.7   # Weight for false negatives
+  # Distributed training
+  distributed: true
+  world_size: 8  # 2 nodes × 4 GPUs each
+  use_amp: true
 
-# Multi-GPU configuration (for FSDP)
-distributed:
-  backend: "nccl"
-  find_unused_parameters: false
+  # Checkpointing
+  save_every_n_epochs: 10
+  monitor_metric: "val_dice_score"
+  monitor_mode: "max"
+  
+  # DDP settings
+  ddp:
+    find_unused_parameters: false
+    static_graph: true
+    gradient_as_bucket_view: true
+    broadcast_buffers: false
+    bucket_cap_mb: 25
 
-# Data augmentation (applied in dataset)
-augmentation:
-  rotation_range: 15      # Degrees
-  scale_range: [0.9, 1.1] # Scale factor range
-  intensity_range: [0.8, 1.2]  # Intensity multiplication range
-  elastic_deformation: false
+  # Optimizer
+  optimizer:
+    type: "AdamW"
+    weight_decay: 0.01
+    betas: [0.9, 0.999]
+    eps: !!float 1e-8
+    component_lr:
+      backbone: !!float 5e-6
+      pixel_decoder: !!float 5e-5
+      seg_predictor: !!float 1e-4
+      text_encoder: !!float 2.5e-5
+      language_encoder: !!float 1e-6
+      bone_classifier: !!float 1e-3
+      object_existence_head: !!float 1e-3
+      default: !!float 1e-4
+
+  scheduler:
+    type: "cosine"
+    eta_min: 1e-6
+
+model:
+  backbone:
+    type: "d2focal"
+    pretrain_img_size: 224
+    patch_size: 4
+    embed_dim: 192
+    depths: [2, 2, 18, 2]
+    focal_levels: [4, 4, 4, 4]
+    focal_windows: [3, 3, 3, 3]
+    drop_path_rate: 0.3
+    use_postln_in_modulation: false
+  
+  sem_seg_head:
+    type: "maskformer_head"
+  
+  num_bone_classes: 15
+  freeze_components: ["backbone", "language_encoder"] # [backbone, pixel_decoder, seg_predictor, predictor, text_encoder, language_encoder, bone_classifier, object_existence_head]
+
+dataset:
+  image_size: 512
+  train_split: 0.8
+  val_split: 0.2
+  test_split: 0.0
+  seed: 123
+  
+  augmentation:
+    rotation_range: 10
+    scaling_range: [0.9, 1.1]
+    intensity_range: [0.9, 1.1]
+    elastic_deformation: true
+    flip_probability: 0.5
+  
+  # Text prompts for each bone class
+  text_prompts:
+    femur_left: "femur left"
+    femur_right: "femur right"
+    tibia_left: "tibia left"
+    tibia_right: "tibia right"
+    patella_left: "patella left"
+    patella_right: "patella right"
+    humerus_left: "humerus left"
+    humerus_right: "humerus right"
+    scapula_left: "scapula left"
+    scapula_right: "scapula right"
+    clavicula_left: "clavicula left"
+    clavicula_right: "clavicula right"
+    hip_left: "hip left"
+    hip_right: "hip right"
+    sacrum: "sacrum"
+
+loss:
+  segmentation_loss:
+    weights:
+      dice: 0.6
+      focal: 0.3
+      tversky: 0.1
+    
+    dice:
+      smooth: 1.0
+    
+    focal:
+      alpha: 0.35
+      gamma: 2.0
+    
+    tversky:
+      alpha: 0.4
+      beta: 0.6
+  
+  object_existence_weight: 0.1
+  bone_classification_weight: 0.05
+  bone_classification_loss_smoothing: 0.0
+
+evaluation:
+  metrics: ["dice", "iou", "sensitivity", "specificity", "hausdorff_distance"]
+
+data_loading:
+  num_workers: 8
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 4
+  drop_last: true
