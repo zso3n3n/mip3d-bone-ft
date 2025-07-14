@@ -14,6 +14,7 @@ from torch.cuda.amp import GradScaler, autocast
 from pathlib import Path
 from typing import Dict, Any
 import mlflow
+import numpy as np
 from collections import defaultdict
 
 from losses import SegmentationLoss
@@ -71,7 +72,11 @@ class Trainer:
         # Training state
         self.current_epoch = 0
         self.global_step = 0
-        self.best_metric = 0.0
+        
+        # Initialize best_metric based on monitor_metric direction
+        monitor_metric = config['training'].get('monitor_metric', 'val_dice_score')
+        monitor_mode = config['training'].get('monitor_mode', 'max')
+        self.best_metric = float('-inf') if monitor_mode == 'max' else float('inf')
         
         # Setup DDP for distributed training
         if self.local_rank == 0:
@@ -139,76 +144,110 @@ class Trainer:
                 self.logger.info("Single GPU training")
     
     def _setup_optimizer_and_scheduler(self, model):
-        """Setup component-wise optimizer with different learning rates."""
-        # Get component parameters from the model
-        component_params = model.get_component_parameters()
+        """Setup optimizer with component-specific learning rates and scheduler."""
+        config = self.config['training']
+        component_lr = config['optimizer']['component_lr']
         
-        # Build parameter groups with component-specific learning rates
+        # Get frozen components from model config
+        frozen_components = self.config['model'].get('freeze_components', [])
+        
+        # Track parameters that have been assigned to avoid duplicates
+        assigned_params = set()
         param_groups = []
         
-        # Use optimizer.component_lr from config, with fallback to learning_rates
-        optimizer_config = self.config['training']['optimizer']
-        lr_config = optimizer_config.get('component_lr', {})
-        
-        # Fallback to learning_rates if component_lr is not available
-        if not lr_config:
-            lr_config = self.config['training'].get('learning_rates', {})
-        
-        for component_name, params in component_params.items():
-            if params:  # Only add non-empty parameter lists
-                lr = lr_config.get(component_name, lr_config.get('default', 1e-4))
-                # Ensure learning rate is a float
-                lr = float(lr)
+        # Helper function to add parameter group safely
+        def add_param_group(params, lr, name):
+            # Filter out already assigned parameters
+            new_params = []
+            for p in params:
+                if id(p) not in assigned_params:
+                    assigned_params.add(id(p))
+                    new_params.append(p)
+                else:
+                    if self.local_rank == 0:
+                        self.logger.warning(f"Parameter from {name} already assigned to another group, skipping")
+            
+            if new_params:  # Only add group if there are new parameters
                 param_groups.append({
-                    'params': params,
-                    'lr': lr,
-                    'name': component_name
+                    'params': new_params,
+                    'lr': float(lr),
+                    'name': name
                 })
+        
+        # Define component mappings
+        component_mappings = {
+            'backbone': ['backbone'],
+            'pixel_decoder': ['pixel_decoder'],
+            'seg_predictor': ['seg_predictor'],
+            'text_encoder': ['seg_predictor.text_encoder'], 
+            'language_encoder': ['seg_predictor.language_encoder'],
+            'bone_classifier': ['bone_classifier'],
+            'object_existence_head': ['object_existence_head']
+        }
+        
+        # Add parameters for each component
+        for component_name, lr in component_lr.items():
+            if component_name == 'default':
+                continue
+            
+            # Skip frozen components
+            if component_name in frozen_components:
                 if self.local_rank == 0:
-                    self.logger.info(f"Component '{component_name}': {len(params)} param groups, LR={lr}")
+                    self.logger.info(f"Skipping frozen component: {component_name}")
+                continue
+
+            lr = float(lr)
+
+            if component_name in component_mappings:
+                for module_path in component_mappings[component_name]:
+                    module = model
+                    for part in module_path.split('.'):
+                        if hasattr(module, part):
+                            module = getattr(module, part)
+                        else:
+                            module = None
+                            break
+                    
+                    if module is not None and hasattr(module, 'parameters'):
+                        # Only add parameters that require gradients
+                        params = [p for p in module.parameters() if p.requires_grad]
+                        if params:
+                            add_param_group(params, lr, component_name)
+        
+        # Collect remaining parameters for default group
+        all_assigned = set(assigned_params)
+        remaining_params = []
+        for p in model.parameters():
+            if p.requires_grad and id(p) not in all_assigned:
+                remaining_params.append(p)
+        
+        if remaining_params:
+            param_groups.append({
+                'params': remaining_params,
+                'lr': float(component_lr.get('default', 1e-4)),
+                'name': 'default'
+            })
+        
+        # Log parameter group info
+        if self.local_rank == 0:
+            self.logger.info(f"Optimizer parameter groups:")
+            for group in param_groups:
+                self.logger.info(f"  {group['name']}: {len(group['params'])} parameters, lr={group['lr']}")
         
         # Create optimizer
-        if optimizer_config['type'] == 'AdamW':
-            # Ensure proper type conversion for optimizer parameters
-            weight_decay = float(optimizer_config.get('weight_decay', 0.01))
-            eps = float(optimizer_config.get('eps', 1e-8))
-            betas = optimizer_config.get('betas', (0.9, 0.999))
-            
-            # Convert betas to tuple of floats if it's a list
-            if isinstance(betas, list):
-                betas = tuple(float(b) for b in betas)
-            
-            optimizer = torch.optim.AdamW(
-                param_groups,
-                weight_decay=weight_decay,
-                betas=betas,
-                eps=eps
-            )
-        else:
-            raise ValueError(f"Unsupported optimizer: {optimizer_config['type']}")
+        optimizer = torch.optim.AdamW(
+            param_groups,
+            weight_decay=config['optimizer']['weight_decay'],
+            betas=config['optimizer']['betas'],
+            eps=config['optimizer']['eps']
+        )
         
         # Create scheduler
-        scheduler_config = self.config['training']['scheduler']
-        if scheduler_config['type'] == 'cosine':
-            T_max = int(scheduler_config['T_max'])
-            eta_min = float(scheduler_config.get('eta_min', 0))
-            
-            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                optimizer,
-                T_max=T_max,
-                eta_min=eta_min
-            )
-        elif scheduler_config['type'] == 'step':
-            step_size = int(scheduler_config['step_size'])
-            gamma = float(scheduler_config.get('gamma', 0.1))
-            
-            scheduler = torch.optim.lr_scheduler.StepLR(
-                optimizer,
-                step_size=step_size,
-                gamma=gamma
-            )
-        else:
-            raise ValueError(f"Unsupported scheduler: {scheduler_config['type']}")
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=config['scheduler'].get('T_max', config['max_epochs']),
+            eta_min=float(config['scheduler']['eta_min'])
+        )
         
         return optimizer, scheduler
     
@@ -255,12 +294,12 @@ class Trainer:
                 # Accumulate metrics
                 for key, value in loss_dict.items():
                     if torch.is_tensor(value):
-                        epoch_metrics[f'train_{key}'] += value.item()
+                        epoch_metrics[f'train_{key}_loss'] += value.item()
                     else:
-                        epoch_metrics[f'train_{key}'] += value
+                        epoch_metrics[f'train_{key}_loss'] += value
                 
                 for key, value in batch_metrics.items():
-                    epoch_metrics[f'train_{key}'] += value
+                    epoch_metrics[f'train_{key}_score'] += value
             
             # Log batch-level metrics
             batch_time = time.time() - batch_start_time
@@ -306,7 +345,6 @@ class Trainer:
                     loss_dict = self.loss_fn(outputs, batch)
                 
                 # Update metrics
-                # Fixed: use the correct method name and extract predictions
                 predictions = outputs.get('pred_gmasks', outputs.get('predictions', {}).get('pred_gmasks'))
                 if predictions is None:
                     self.logger.warning("No predictions found in model output")
@@ -317,12 +355,12 @@ class Trainer:
                 # Accumulate metrics
                 for key, value in loss_dict.items():
                     if torch.is_tensor(value):
-                        epoch_metrics[f'val_{key}'] += value.item()
+                        epoch_metrics[f'val_{key}_loss'] += value.item()
                     else:
-                        epoch_metrics[f'val_{key}'] += value
+                        epoch_metrics[f'val_{key}_loss'] += value
                 
                 for key, value in batch_metrics.items():
-                    epoch_metrics[f'val_{key}'] += value
+                    epoch_metrics[f'val_{key}_score'] += value
         
         # Average metrics over batches
         for key in epoch_metrics:
@@ -362,13 +400,25 @@ class Trainer:
                 
                 # Save checkpoint
                 if self.local_rank == 0:
-                    # Fixed: use consistent metric name
-                    current_dice = val_metrics.get('val_dice', 0)
-                    is_best = current_dice > self.best_metric
-                    if is_best:
-                        self.best_metric = current_dice
+                    save_interval = self.config['training'].get('save_every_n_epochs', 1)
+                    monitor_metric = self.config['training'].get('monitor_metric', 'val_dice_score')
+                    monitor_mode = self.config['training'].get('monitor_mode', 'max')
                     
-                    self.save_checkpoint(epoch, all_metrics, is_best)
+                    # Get the current value of the monitored metric
+                    current_metric = val_metrics.get(monitor_metric, float('-inf') if monitor_mode == 'max' else float('inf'))
+                    
+                    # Check if current metric is better than best
+                    if monitor_mode == 'max':
+                        is_best = current_metric > self.best_metric
+                    else:  # monitor_mode == 'min'
+                        is_best = current_metric < self.best_metric
+                    
+                    if is_best:
+                        self.best_metric = current_metric
+                    
+                    # Save if it's the right interval AND if it's the best model
+                    if (epoch + 1) % save_interval == 0 and is_best:
+                        self.save_checkpoint(epoch, all_metrics)
                 
                 # Synchronize processes
                 if self.world_size > 1:
@@ -390,7 +440,7 @@ class Trainer:
         except Exception as e:
             self.logger.warning(f"Failed to log metrics to MLflow: {e}")
     
-    def save_checkpoint(self, epoch: int, metrics: Dict[str, float], is_best: bool = False):
+    def save_checkpoint(self, epoch: int, metrics: Dict[str, float]):
         """Save training checkpoint."""
         # Get the underlying model (unwrap DDP if necessary)
         model_to_save = self.model.module if hasattr(self.model, 'module') else self.model
@@ -409,21 +459,11 @@ class Trainer:
         if self.use_amp and self.scaler is not None:
             checkpoint['scaler_state_dict'] = self.scaler.state_dict()
         
-        # Save regular checkpoint
+        # Save
         checkpoint_path = self.checkpoint_dir / f"checkpoint_epoch_{epoch}.pt"
         torch.save(checkpoint, checkpoint_path)
-        
-        # Save best checkpoint
-        if is_best:
-            best_path = self.checkpoint_dir / "best_checkpoint.pt"
-            torch.save(checkpoint, best_path)
-            self.logger.info(f"New best checkpoint saved with metric: {self.best_metric:.4f}")
-        
-        # Save latest checkpoint
-        latest_path = self.checkpoint_dir / "latest_checkpoint.pt"
-        torch.save(checkpoint, latest_path)
-        
-        self.logger.info(f"Checkpoint saved: {checkpoint_path}")
+        self.logger.info(f"Checkpoint saved: {checkpoint_path} on epoch {epoch}")
+
     
     def load_checkpoint(self, checkpoint_path: str):
         """Load training checkpoint for resuming training."""

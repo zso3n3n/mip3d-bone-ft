@@ -166,8 +166,15 @@ def main():
     sys.stderr.flush()
 
     # Log config params with MLFlow
-    for k, v in _flatten(config.get("training", {})).items():
-            mlflow.log_param(k, v)
+    for section in ["training","model", "loss"]:
+        if section in config:
+            for k, v in _flatten(config.get(section, {}), parent=section).items():
+                # Truncate long values to fit MLflow's 250 char limit
+                if isinstance(v, (list, dict)):
+                    v = str(v)[:247] + "..." if len(str(v)) > 250 else str(v)
+                elif isinstance(v, str) and len(v) > 250:
+                    v = v[:247] + "..."
+                mlflow.log_param(k, v)
     
     try:
           

@@ -38,7 +38,7 @@ environment_variables:
   NCCL_SOCKET_IFNAME: "^lo,docker,virbr,vmnet,veth"  # avoid virtual ifs
   NCCL_NSOCKS_PERTHREAD: "4"
   NCCL_SOCKET_NTHREADS: "4"
-  PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:512,expandable_segments:True"
+  PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:512,expandable_segments:False"
   CUDA_LAUNCH_BLOCKING: "0"
   TOKENIZERS_PARALLELISM: "false"
 

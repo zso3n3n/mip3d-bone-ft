@@ -152,10 +152,7 @@ class SegmentationMetrics:
             metrics['iou'] += self.iou_score(pred, target).item()
             metrics['sensitivity'] += self.sensitivity(pred, target).item()
             metrics['specificity'] += self.specificity(pred, target).item()
-            
-            # Hausdorff distance (computationally expensive, so only for small batches)
-            if batch_size <= 4:
-                metrics['hausdorff_distance'] += self.hausdorff_distance(pred, target)
+            metrics['hausdorff_distance'] += self.hausdorff_distance(pred, target) # Expensive - maybe remove               
         
         # Average metrics
         for key in metrics:

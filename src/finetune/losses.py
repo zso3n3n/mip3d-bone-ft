@@ -181,13 +181,13 @@ class SegmentationLoss(nn.Module):
         
         # Object existence loss
         self.object_existence_loss = nn.BCEWithLogitsLoss()
-        self.object_existence_weight = config['object_existence_loss']['weight']
+        self.object_existence_weight = config.get('object_existence_weight', 0.1)
         
         # Bone classification loss
         self.bone_classification_loss = nn.CrossEntropyLoss(
-            label_smoothing=config['bone_classification_loss']['label_smoothing']
+            label_smoothing=config.get('bone_classification_loss_smoothing', 0.0)
         )
-        self.bone_classification_weight = config['bone_classification_loss']['weight']
+        self.bone_classification_weight = config.get('bone_classification_weight', 0.1)
     
     def forward(self, outputs: Dict, batch: Dict) -> Dict[str, torch.Tensor]:
         """
