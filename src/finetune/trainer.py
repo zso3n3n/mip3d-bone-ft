@@ -16,6 +16,7 @@ from typing import Dict, Any
 import mlflow
 import numpy as np
 from collections import defaultdict
+import nibabel as nib
 
 from losses import SegmentationLoss
 from metrics import SegmentationMetrics
@@ -118,6 +119,18 @@ class Trainer:
         checkpoint_dir = config['training'].get('checkpoint_dir', './checkpoints')
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+        # Directory to save best validation predictions
+        predictions_dir = config['training'].get('predictions_dir')
+        if predictions_dir is not None:
+            self.predictions_dir = Path(predictions_dir)
+            if self.local_rank == 0:
+                self.predictions_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            self.predictions_dir = None
+
+        # Storage for latest validation predictions
+        self.latest_predictions = []
         
     def _setup_ddp(self):
         """Setup Distributed Data Parallel."""
@@ -290,6 +303,17 @@ class Trainer:
                     predictions = torch.zeros_like(batch['mask'])
                 
                 batch_metrics = self.metrics.compute_batch_metrics(predictions, batch['mask'])
+
+                # Store predictions for saving later (detach to avoid memory leak)
+                if self.predictions_dir is not None:
+                    for i in range(predictions.shape[0]):
+                        self.latest_predictions.append({
+                            'subject_id': batch['subject_id'][i],
+                            'bone_name': batch['bone_name'][i],
+                            'image': batch['image'][i].detach().cpu(),
+                            'mask': batch['mask'][i].detach().cpu(),
+                            'prediction': predictions[i].detach().cpu(),
+                        })
                 
                 # Accumulate metrics
                 for key, value in loss_dict.items():
@@ -328,9 +352,12 @@ class Trainer:
     def validate_epoch(self) -> Dict[str, float]:
         """Validate for one epoch."""
         self.model.eval()
-        
+
         epoch_metrics = defaultdict(float)
         num_batches = len(self.val_dataloader)
+
+        # Reset latest predictions storage
+        self.latest_predictions = []
         
         start_time = time.time()
         
@@ -419,6 +446,8 @@ class Trainer:
                     # Save if it's the right interval AND if it's the best model
                     if (epoch + 1) % save_interval == 0 and is_best:
                         self.save_checkpoint(epoch, all_metrics)
+                        if self.predictions_dir is not None:
+                            self._save_best_predictions()
                 
                 # Synchronize processes
                 if self.world_size > 1:
@@ -488,3 +517,31 @@ class Trainer:
         
         self.logger.info(f"Checkpoint loaded from {checkpoint_path}")
         self.logger.info(f"Resuming from epoch {self.current_epoch}, global step {self.global_step}")
+
+    def _save_best_predictions(self):
+        """Save validation predictions for the current best model."""
+        if not self.latest_predictions:
+            return
+
+        for item in self.latest_predictions:
+            subject_dir = self.predictions_dir / item['subject_id']
+            subject_dir.mkdir(parents=True, exist_ok=True)
+
+            img_np = item['image'].squeeze().numpy()
+            mask_np = item['mask'].squeeze().numpy()
+            pred_np = torch.sigmoid(item['prediction']).squeeze().numpy()
+
+            # Threshold prediction
+            pred_bin = (pred_np > 0.5).astype(np.uint8)
+
+            # Save image if not exists
+            img_path = subject_dir / 'image.nii.gz'
+            if not img_path.exists():
+                nib.save(nib.Nifti1Image(img_np, np.eye(4)), img_path)
+
+            gt_path = subject_dir / f"{item['bone_name']}_mask.nii.gz"
+            pred_path = subject_dir / f"pred_{item['bone_name']}_mask.nii.gz"
+
+            nib.save(nib.Nifti1Image(mask_np, np.eye(4)), gt_path)
+            nib.save(nib.Nifti1Image(pred_bin.astype(np.uint8), np.eye(4)), pred_path)
+
