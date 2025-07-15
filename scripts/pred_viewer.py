@@ -156,11 +156,13 @@ class PredictionViewer:
         self.ax_coronal.clear()
 
         def _get_slice(data, axis, index):
-            """Return a 2D slice from ``data`` without extra dimensions."""
+            """Return a 2D slice from ``data`` without dropping singleton dimensions."""
             slice_ = np.take(data, index, axis=axis)
-            slice_ = np.squeeze(slice_)
-            while slice_.ndim > 2:
-                slice_ = slice_[0]
+            if slice_.ndim > 2:
+                # If there are unexpected extra dimensions, keep selecting the first
+                # element along the leading axes until only 2 remain.
+                while slice_.ndim > 2:
+                    slice_ = slice_[0]
             return slice_
 
         axial_slice = _get_slice(self.image_data, 2, self.current_axial)
