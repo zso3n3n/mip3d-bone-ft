@@ -42,7 +42,9 @@ class PredictionViewer:
             raise FileNotFoundError(f"Image not found: {self.image_path}")
 
         self.image_nifti = nib.load(str(self.image_path))
-        self.image_data = np.squeeze(self.image_nifti.get_fdata())
+        # Do not squeeze to preserve 3D shape (some images may have a singleton
+        # dimension)
+        self.image_data = self.image_nifti.get_fdata()
         self.shape = self.image_data.shape
 
         gt_mask_paths = [p for p in sorted(subject_dir.glob("*_mask.nii.gz")) if not p.name.startswith("pred_")]
@@ -57,8 +59,11 @@ class PredictionViewer:
                 print(f"Warning: Prediction mask not found for bone '{bone}' in subject '{subject_dir.name}'")
                 continue
             self.bones.append(bone)
-            self.gt_masks[bone] = np.squeeze(nib.load(str(gt_path)).get_fdata())
-            self.pred_masks[bone] = np.squeeze(nib.load(str(pred_path)).get_fdata())
+            # Avoid squeezing mask data so we maintain a 3D array even if a
+            # dimension is of size one. This prevents indexing errors when
+            # displaying slices.
+            self.gt_masks[bone] = nib.load(str(gt_path)).get_fdata()
+            self.pred_masks[bone] = nib.load(str(pred_path)).get_fdata()
             print(f"Loaded subject {subject_name}\nBone: {bone}, GT shape: {self.gt_masks[bone].shape}, Pred shape: {self.pred_masks[bone].shape}")
             print(f"Image shape: {self.image_data.shape}")
 
@@ -140,9 +145,17 @@ class PredictionViewer:
         self.ax_sagittal.clear()
         self.ax_coronal.clear()
 
-        axial_slice = self.image_data[:, :, self.current_axial]
-        sagittal_slice = self.image_data[self.current_sagittal, :, :]
-        coronal_slice = self.image_data[:, self.current_coronal, :]
+        def _get_slice(data, axis, index):
+            """Return a 2D slice from ``data`` without extra dimensions."""
+            slice_ = np.take(data, index, axis=axis)
+            slice_ = np.squeeze(slice_)
+            if slice_.ndim > 2:
+                slice_ = np.take(slice_, 0, axis=0)
+            return slice_
+
+        axial_slice = _get_slice(self.image_data, 2, self.current_axial)
+        sagittal_slice = _get_slice(self.image_data, 0, self.current_sagittal)
+        coronal_slice = _get_slice(self.image_data, 1, self.current_coronal)
 
         self.ax_axial.imshow(axial_slice.T, cmap='gray', origin='lower')
         self.ax_sagittal.imshow(sagittal_slice.T, cmap='gray', origin='lower')
@@ -151,13 +164,31 @@ class PredictionViewer:
         gt = self.gt_masks[self.selected_bone]
         pred = self.pred_masks[self.selected_bone]
 
-        mask_axial = np.ma.masked_where(gt[:, :, self.current_axial] == 0, gt[:, :, self.current_axial])
-        mask_sagittal = np.ma.masked_where(gt[self.current_sagittal, :, :] == 0, gt[self.current_sagittal, :, :])
-        mask_coronal = np.ma.masked_where(gt[:, self.current_coronal, :] == 0, gt[:, self.current_coronal, :])
+        mask_axial = np.ma.masked_where(
+            _get_slice(gt, 2, self.current_axial) == 0,
+            _get_slice(gt, 2, self.current_axial),
+        )
+        mask_sagittal = np.ma.masked_where(
+            _get_slice(gt, 0, self.current_sagittal) == 0,
+            _get_slice(gt, 0, self.current_sagittal),
+        )
+        mask_coronal = np.ma.masked_where(
+            _get_slice(gt, 1, self.current_coronal) == 0,
+            _get_slice(gt, 1, self.current_coronal),
+        )
 
-        pred_axial = np.ma.masked_where(pred[:, :, self.current_axial] == 0, pred[:, :, self.current_axial])
-        pred_sagittal = np.ma.masked_where(pred[self.current_sagittal, :, :] == 0, pred[self.current_sagittal, :, :])
-        pred_coronal = np.ma.masked_where(pred[:, self.current_coronal, :] == 0, pred[:, self.current_coronal, :])
+        pred_axial = np.ma.masked_where(
+            _get_slice(pred, 2, self.current_axial) == 0,
+            _get_slice(pred, 2, self.current_axial),
+        )
+        pred_sagittal = np.ma.masked_where(
+            _get_slice(pred, 0, self.current_sagittal) == 0,
+            _get_slice(pred, 0, self.current_sagittal),
+        )
+        pred_coronal = np.ma.masked_where(
+            _get_slice(pred, 1, self.current_coronal) == 0,
+            _get_slice(pred, 1, self.current_coronal),
+        )
 
         self.ax_axial.imshow(mask_axial.T, cmap='spring', origin='lower', alpha=0.6)
         self.ax_sagittal.imshow(mask_sagittal.T, cmap='spring', origin='lower', alpha=0.6)
