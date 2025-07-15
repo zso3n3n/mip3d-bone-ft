@@ -388,6 +388,18 @@ class Trainer:
                 
                 for key, value in batch_metrics.items():
                     epoch_metrics[f'val_{key}_score'] += value
+
+                # Store predictions for saving later (detach to avoid memory leak)
+                if self.predictions_dir is not None:
+                    batch_size = predictions.shape[0]
+                    for i in range(batch_size):
+                        self.latest_predictions.append({
+                            'subject_id': batch['subject_id'][i],
+                            'bone_name': batch['bone_name'][i],
+                            'image': batch['image'][i].detach().cpu(),
+                            'mask': batch['mask'][i].detach().cpu(),
+                            'prediction': predictions[i].detach().cpu(),
+                        })
         
         # Average metrics over batches
         for key in epoch_metrics:
@@ -446,8 +458,7 @@ class Trainer:
                     # Save if it's the right interval AND if it's the best model
                     if (epoch + 1) % save_interval == 0 and is_best:
                         self.save_checkpoint(epoch, all_metrics)
-                        if self.predictions_dir is not None:
-                            self._save_best_predictions()
+                        self._save_best_predictions()
                 
                 # Synchronize processes
                 if self.world_size > 1:
@@ -521,8 +532,10 @@ class Trainer:
     def _save_best_predictions(self):
         """Save validation predictions for the current best model."""
         if not self.latest_predictions:
+            self.logger.warning("No predictions to save. Skipping best predictions saving.")
             return
 
+        self.logger.info("Saving best validation predictions...")
         for item in self.latest_predictions:
             subject_dir = self.predictions_dir / item['subject_id']
             subject_dir.mkdir(parents=True, exist_ok=True)
@@ -544,4 +557,6 @@ class Trainer:
 
             nib.save(nib.Nifti1Image(mask_np, np.eye(4)), gt_path)
             nib.save(nib.Nifti1Image(pred_bin.astype(np.uint8), np.eye(4)), pred_path)
+
+        self.logger.info(f"Best predictions saved to {self.predictions_dir}")   
 
