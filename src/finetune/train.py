@@ -185,15 +185,18 @@ def main():
         output_dir = Path(args.output_dir)
         model_dir = output_dir / "model"
         evaluation_dir = output_dir / "evaluation"
+        predictions_dir = model_dir / "best_preds"
         
         # Create directories if they don't exist (only on main process)
         if local_rank == 0:
             model_dir.mkdir(parents=True, exist_ok=True)
             evaluation_dir.mkdir(parents=True, exist_ok=True)
+            predictions_dir.mkdir(parents=True, exist_ok=True)
         
         # Override config with remaining CLI arguments and directory paths
         config['training']['checkpoint_dir'] = str(model_dir)
         config['training']['evaluation_dir'] = str(evaluation_dir)
+        config['training']['predictions_dir'] = str(predictions_dir)
         
                
         # Create model using refactored fine-tuning architecture

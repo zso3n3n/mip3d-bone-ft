@@ -16,6 +16,7 @@ from typing import Dict, Any
 import mlflow
 import numpy as np
 from collections import defaultdict
+import nibabel as nib
 
 from losses import SegmentationLoss
 from metrics import SegmentationMetrics
@@ -118,6 +119,18 @@ class Trainer:
         checkpoint_dir = config['training'].get('checkpoint_dir', './checkpoints')
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+        # Directory to save best validation predictions
+        predictions_dir = config['training'].get('predictions_dir')
+        if predictions_dir is not None:
+            self.predictions_dir = Path(predictions_dir)
+            if self.local_rank == 0:
+                self.predictions_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            self.predictions_dir = None
+
+        # Storage for latest validation predictions
+        self.latest_predictions = []
         
     def _setup_ddp(self):
         """Setup Distributed Data Parallel."""
@@ -290,6 +303,17 @@ class Trainer:
                     predictions = torch.zeros_like(batch['mask'])
                 
                 batch_metrics = self.metrics.compute_batch_metrics(predictions, batch['mask'])
+
+                # Store predictions for saving later (detach to avoid memory leak)
+                if self.predictions_dir is not None:
+                    for i in range(predictions.shape[0]):
+                        self.latest_predictions.append({
+                            'subject_id': batch['subject_id'][i],
+                            'bone_name': batch['bone_name'][i],
+                            'image': batch['image'][i].detach().cpu(),
+                            'mask': batch['mask'][i].detach().cpu(),
+                            'prediction': predictions[i].detach().cpu(),
+                        })
                 
                 # Accumulate metrics
                 for key, value in loss_dict.items():
@@ -328,9 +352,12 @@ class Trainer:
     def validate_epoch(self) -> Dict[str, float]:
         """Validate for one epoch."""
         self.model.eval()
-        
+
         epoch_metrics = defaultdict(float)
         num_batches = len(self.val_dataloader)
+
+        # Reset latest predictions storage
+        self.latest_predictions = []
         
         start_time = time.time()
         
@@ -361,6 +388,18 @@ class Trainer:
                 
                 for key, value in batch_metrics.items():
                     epoch_metrics[f'val_{key}_score'] += value
+
+                # Store predictions for saving later (detach to avoid memory leak)
+                if self.predictions_dir is not None:
+                    batch_size = predictions.shape[0]
+                    for i in range(batch_size):
+                        self.latest_predictions.append({
+                            'subject_id': batch['subject_id'][i],
+                            'bone_name': batch['bone_name'][i],
+                            'image': batch['image'][i].detach().cpu(),
+                            'mask': batch['mask'][i].detach().cpu(),
+                            'prediction': predictions[i].detach().cpu(),
+                        })
         
         # Average metrics over batches
         for key in epoch_metrics:
@@ -419,6 +458,7 @@ class Trainer:
                     # Save if it's the right interval AND if it's the best model
                     if (epoch + 1) % save_interval == 0 and is_best:
                         self.save_checkpoint(epoch, all_metrics)
+                        self._save_best_predictions()
                 
                 # Synchronize processes
                 if self.world_size > 1:
@@ -488,3 +528,49 @@ class Trainer:
         
         self.logger.info(f"Checkpoint loaded from {checkpoint_path}")
         self.logger.info(f"Resuming from epoch {self.current_epoch}, global step {self.global_step}")
+
+    def _save_best_predictions(self):
+        """Save validation predictions for the current best model as 3D volumes."""
+        if not self.latest_predictions:
+            self.logger.warning("No predictions to save. Skipping best predictions saving.")
+            return
+
+        self.logger.info("Saving best validation predictions...")
+
+        # Group predictions by subject and bone
+        grouped = defaultdict(lambda: defaultdict(list))
+        images = defaultdict(list)
+        masks = defaultdict(lambda: defaultdict(list))
+
+        for item in self.latest_predictions:
+            subject_id = item['subject_id']
+            bone_name = item['bone_name']
+            # Each prediction is a 2D slice, shape (H, W)
+            grouped[subject_id][bone_name].append(torch.sigmoid(item['prediction']).squeeze().numpy())
+            masks[subject_id][bone_name].append(item['mask'].squeeze().numpy())
+            images[subject_id].append(item['image'].squeeze().numpy())
+
+        for subject_id in grouped:
+            subject_dir = self.predictions_dir / subject_id
+            subject_dir.mkdir(parents=True, exist_ok=True)
+
+            # Save image volume (assume all slices are stacked along last axis)
+            img_volume = np.stack(images[subject_id], axis=-1)  # shape (H, W, D)
+            img_path = subject_dir / 'image.nii.gz'
+            if not img_path.exists():
+                nib.save(nib.Nifti1Image(img_volume, np.eye(4)), img_path)
+
+            for bone_name in grouped[subject_id]:
+                # Stack mask and prediction slices into 3D volumes
+                mask_volume = np.stack(masks[subject_id][bone_name], axis=-1)
+                pred_volume = np.stack(grouped[subject_id][bone_name], axis=-1)
+                pred_bin = (pred_volume > 0.5).astype(np.uint8)
+
+                gt_path = subject_dir / f"{bone_name}_mask.nii.gz"
+                pred_path = subject_dir / f"pred_{bone_name}_mask.nii.gz"
+
+                nib.save(nib.Nifti1Image(mask_volume.astype(np.uint8), np.eye(4)), gt_path)
+                nib.save(nib.Nifti1Image(pred_bin, np.eye(4)), pred_path)
+
+        self.logger.info(f"Best predictions saved to {self.predictions_dir}")
+
