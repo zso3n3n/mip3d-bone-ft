@@ -149,8 +149,8 @@ class PredictionViewer:
             """Return a 2D slice from ``data`` without extra dimensions."""
             slice_ = np.take(data, index, axis=axis)
             slice_ = np.squeeze(slice_)
-            if slice_.ndim > 2:
-                slice_ = np.take(slice_, 0, axis=0)
+            while slice_.ndim > 2:
+                slice_ = slice_[0]
             return slice_
 
         axial_slice = _get_slice(self.image_data, 2, self.current_axial)
