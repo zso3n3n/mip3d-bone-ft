@@ -10,6 +10,7 @@ import argparse
 import shutil
 import os
 from pathlib import Path
+from scipy.ndimage import zoom
 
 import nibabel as nib
 import numpy as np
@@ -47,6 +48,11 @@ class PredictionViewer:
             raise ValueError(f"Expected 3-D data, got shape {arr.shape}")
         return arr
 
+    def _resize_volume(self, volume: np.ndarray, target_shape: tuple, order: int = 0) -> np.ndarray:
+        """Resize ``volume`` to ``target_shape`` using nearest-neighbor interpolation."""
+        factors = [t / s for t, s in zip(target_shape, volume.shape)]
+        return zoom(volume, factors, order=order)
+
     def load_subject(self, subject_name):
         subject_dir = self.subjects_dir / subject_name
         self.image_path = subject_dir / "image.nii.gz"
@@ -72,8 +78,16 @@ class PredictionViewer:
             # Avoid squeezing mask data so we maintain a 3D array even if a
             # dimension is of size one. This prevents indexing errors when
             # displaying slices.
-            self.gt_masks[bone] = self._ensure_3d(nib.load(str(gt_path)).get_fdata())
-            self.pred_masks[bone] = self._ensure_3d(nib.load(str(pred_path)).get_fdata())
+            gt_volume = self._ensure_3d(nib.load(str(gt_path)).get_fdata())
+            pred_volume = self._ensure_3d(nib.load(str(pred_path)).get_fdata())
+
+            if gt_volume.shape != self.shape:
+                gt_volume = self._resize_volume(gt_volume, self.shape, order=0)
+            if pred_volume.shape != self.shape:
+                pred_volume = self._resize_volume(pred_volume, self.shape, order=0)
+
+            self.gt_masks[bone] = gt_volume
+            self.pred_masks[bone] = pred_volume
             print(f"Loaded subject {subject_name}\nBone: {bone}, GT shape: {self.gt_masks[bone].shape}, Pred shape: {self.pred_masks[bone].shape}")
             print(f"Image shape: {self.image_data.shape}")
 
