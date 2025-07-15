@@ -35,6 +35,18 @@ class PredictionViewer:
         self.load_subject(self.selected_subject)
         self.setup_plot()
 
+    def _ensure_3d(self, data: np.ndarray) -> np.ndarray:
+        """Return a 3-D array from ``data`` by dropping leading dims and squeezing."""
+        arr = np.asarray(data)
+        while arr.ndim > 3:
+            arr = arr[0]
+        arr = np.squeeze(arr)
+        if arr.ndim == 2:
+            arr = arr[..., np.newaxis]
+        if arr.ndim != 3:
+            raise ValueError(f"Expected 3-D data, got shape {arr.shape}")
+        return arr
+
     def load_subject(self, subject_name):
         subject_dir = self.subjects_dir / subject_name
         self.image_path = subject_dir / "image.nii.gz"
@@ -42,9 +54,7 @@ class PredictionViewer:
             raise FileNotFoundError(f"Image not found: {self.image_path}")
 
         self.image_nifti = nib.load(str(self.image_path))
-        # Do not squeeze to preserve 3D shape (some images may have a singleton
-        # dimension)
-        self.image_data = self.image_nifti.get_fdata()
+        self.image_data = self._ensure_3d(self.image_nifti.get_fdata())
         self.shape = self.image_data.shape
 
         gt_mask_paths = [p for p in sorted(subject_dir.glob("*_mask.nii.gz")) if not p.name.startswith("pred_")]
@@ -62,8 +72,8 @@ class PredictionViewer:
             # Avoid squeezing mask data so we maintain a 3D array even if a
             # dimension is of size one. This prevents indexing errors when
             # displaying slices.
-            self.gt_masks[bone] = nib.load(str(gt_path)).get_fdata()
-            self.pred_masks[bone] = nib.load(str(pred_path)).get_fdata()
+            self.gt_masks[bone] = self._ensure_3d(nib.load(str(gt_path)).get_fdata())
+            self.pred_masks[bone] = self._ensure_3d(nib.load(str(pred_path)).get_fdata())
             print(f"Loaded subject {subject_name}\nBone: {bone}, GT shape: {self.gt_masks[bone].shape}, Pred shape: {self.pred_masks[bone].shape}")
             print(f"Image shape: {self.image_data.shape}")
 
