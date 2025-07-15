@@ -530,33 +530,47 @@ class Trainer:
         self.logger.info(f"Resuming from epoch {self.current_epoch}, global step {self.global_step}")
 
     def _save_best_predictions(self):
-        """Save validation predictions for the current best model."""
+        """Save validation predictions for the current best model as 3D volumes."""
         if not self.latest_predictions:
             self.logger.warning("No predictions to save. Skipping best predictions saving.")
             return
 
         self.logger.info("Saving best validation predictions...")
+
+        # Group predictions by subject and bone
+        grouped = defaultdict(lambda: defaultdict(list))
+        images = defaultdict(list)
+        masks = defaultdict(lambda: defaultdict(list))
+
         for item in self.latest_predictions:
-            subject_dir = self.predictions_dir / item['subject_id']
+            subject_id = item['subject_id']
+            bone_name = item['bone_name']
+            # Each prediction is a 2D slice, shape (H, W)
+            grouped[subject_id][bone_name].append(torch.sigmoid(item['prediction']).squeeze().numpy())
+            masks[subject_id][bone_name].append(item['mask'].squeeze().numpy())
+            images[subject_id].append(item['image'].squeeze().numpy())
+
+        for subject_id in grouped:
+            subject_dir = self.predictions_dir / subject_id
             subject_dir.mkdir(parents=True, exist_ok=True)
 
-            img_np = item['image'].squeeze().numpy()
-            mask_np = item['mask'].squeeze().numpy()
-            pred_np = torch.sigmoid(item['prediction']).squeeze().numpy()
-
-            # Threshold prediction
-            pred_bin = (pred_np > 0.5).astype(np.uint8)
-
-            # Save image if not exists
+            # Save image volume (assume all slices are stacked along last axis)
+            img_volume = np.stack(images[subject_id], axis=-1)  # shape (H, W, D)
             img_path = subject_dir / 'image.nii.gz'
             if not img_path.exists():
-                nib.save(nib.Nifti1Image(img_np, np.eye(4)), img_path)
+                nib.save(nib.Nifti1Image(img_volume, np.eye(4)), img_path)
 
-            gt_path = subject_dir / f"{item['bone_name']}_mask.nii.gz"
-            pred_path = subject_dir / f"pred_{item['bone_name']}_mask.nii.gz"
+            for bone_name in grouped[subject_id]:
+                # Stack mask and prediction slices into 3D volumes
+                mask_volume = np.stack(masks[subject_id][bone_name], axis=-1)
+                pred_volume = np.stack(grouped[subject_id][bone_name], axis=-1)
+                pred_bin = (pred_volume > 0.5).astype(np.uint8)
 
-            nib.save(nib.Nifti1Image(mask_np, np.eye(4)), gt_path)
-            nib.save(nib.Nifti1Image(pred_bin.astype(np.uint8), np.eye(4)), pred_path)
+                gt_path = subject_dir / f"{bone_name}_mask.nii.gz"
+                pred_path = subject_dir / f"pred_{bone_name}_mask.nii.gz"
 
-        self.logger.info(f"Best predictions saved to {self.predictions_dir}")   
+                nib.save(nib.Nifti1Image(mask_volume.astype(np.uint8), np.eye(4)), gt_path)
+                nib.save(nib.Nifti1Image(pred_bin, np.eye(4)), pred_path)
+
+        self.logger.info(f"Best predictions saved to {self.predictions_dir}")
 
