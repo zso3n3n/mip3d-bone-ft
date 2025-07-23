@@ -1,10 +1,14 @@
 # MedImageParse3D Bone Segmentation Fine-tuning Configuration
 
+logging:
+  level: INFO
+
 training:
   # Core training parameters
-  max_epochs: 1
-  batch_size: 12
-  accumulate_grad_batches: 1
+  max_epochs: 10
+  batch_size: 16
+  accumulate_grad_batches: 4
+  log_every_n_steps: 100
   
   # Distributed training
   distributed: true
@@ -12,7 +16,7 @@ training:
   use_amp: true
 
   # Checkpointing
-  save_every_n_epochs: 1
+  save_every_n_epochs: 1000 # will save new bests no matter what
   monitor_metric: "val_dice_score"
   monitor_mode: "max"
   
@@ -31,9 +35,9 @@ training:
     betas: [0.9, 0.999]
     eps: !!float 1e-8
     component_lr:
-      backbone: !!float 5e-6
+      backbone: !!float 1e-5
       pixel_decoder: !!float 5e-5
-      seg_predictor: !!float 1e-4
+      seg_predictor: !!float 1e-5
       text_encoder: !!float 2.5e-5
       language_encoder: !!float 1e-6
       bone_classifier: !!float 1e-3
@@ -60,7 +64,7 @@ model:
     type: "maskformer_head"
   
   num_bone_classes: 15
-  freeze_components: ["backbone", "language_encoder"] # [backbone, pixel_decoder, seg_predictor, predictor, text_encoder, language_encoder, bone_classifier, object_existence_head]
+  freeze_components: ["language_encoder"] # [backbone, pixel_decoder, seg_predictor, predictor, text_encoder, language_encoder, bone_classifier, object_existence_head]
 
 dataset:
   image_size: 512
@@ -68,6 +72,9 @@ dataset:
   val_split: 0.2
   test_split: 0.0
   seed: 123
+  train_slice_sample_percent: 0.01 # Increase this for actual run
+  val_slice_sample_percent: 0.01 # Increase this for actual run
+  validation_subject_viewer: 1
   
   augmentation:
     rotation_range: 10
@@ -96,32 +103,29 @@ dataset:
 
 loss:
   segmentation_loss:
+    metrics: ["dice", "focal"] # Specify which loss terms to use for this run
     weights:
-      dice: 0.6
-      focal: 0.3
-      tversky: 0.1
-    
+      dice: 0.9
+      focal: 0.1
+      tversky: 0.0
     dice:
       smooth: 1.0
-    
     focal:
       alpha: 0.35
       gamma: 2.0
-    
     tversky:
       alpha: 0.4
       beta: 0.6
-  
   object_existence_weight: 0.1
   bone_classification_weight: 0.05
   bone_classification_loss_smoothing: 0.0
 
 evaluation:
-  metrics: ["dice", "iou", "sensitivity", "specificity", "hausdorff_distance"]
+  metrics: ["dice", "iou"] # ["dice","iou", "sensitivity", "specificity", "hausdorff_distance"]
 
 data_loading:
-  num_workers: 8
+  num_workers: 16
   pin_memory: true
   persistent_workers: true
-  prefetch_factor: 4
+  prefetch_factor: 8
   drop_last: true

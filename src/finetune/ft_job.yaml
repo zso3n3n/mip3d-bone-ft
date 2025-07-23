@@ -31,11 +31,10 @@ command: >
   --output_dir ${{outputs.output_dir}}
 
 environment_variables:
-  # DDP-optimized environment variables for A100 80GB
   NCCL_DEBUG: "WARN"
   NCCL_IB_DISABLE: "1"          # hard-disable IB
   NCCL_P2P_LEVEL: "SYS"
-  NCCL_SOCKET_IFNAME: "^lo,docker,virbr,vmnet,veth"  # avoid virtual ifs
+  NCCL_SOCKET_IFNAME: "^lo,docker,virbr,vmnet,veth"
   NCCL_NSOCKS_PERTHREAD: "4"
   NCCL_SOCKET_NTHREADS: "4"
   PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:512,expandable_segments:False"
@@ -45,8 +44,9 @@ environment_variables:
   OMP_NUM_THREADS: "16"
   MKL_NUM_THREADS: "16"
   
-  PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:512,expandable_segments:True"
   CUDA_LAUNCH_BLOCKING: "0"
+
+  MLFLOW_TRACKING_LOG_LEVEL: "WARN"
 
 compute: dynamic
 environment: azureml:medimageparse3d-finetune@latest
@@ -54,6 +54,7 @@ environment: azureml:medimageparse3d-finetune@latest
 resources:
   instance_count: 2
   instance_type: Standard_NC96ads_A100_v4
+  shm_size: 64g
 
 distribution:
   type: pytorch

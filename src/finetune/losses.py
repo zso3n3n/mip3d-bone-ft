@@ -126,7 +126,7 @@ class ComboLoss(nn.Module):
     def __init__(self, config: Dict):
         super().__init__()
         self.weights = config['weights']
-        
+        self.metrics = config.get('metrics', ['dice', 'focal', 'tversky'])
         # Initialize individual loss functions
         self.dice_loss = DiceLoss(**config['dice'])
         self.focal_loss = FocalLoss(**config['focal'])
@@ -137,36 +137,34 @@ class ComboLoss(nn.Module):
         Args:
             predictions: [B, C, H, W] or [B, 1, H, W]
             targets: [B, 1, H, W] or [B, H, W]
-        
         Returns:
             Dictionary with individual losses and total loss
         """
         # Ensure predictions and targets have matching spatial dimensions
         if predictions.shape[-2:] != targets.shape[-2:]:
-            # Resize predictions to match targets
             predictions = F.interpolate(
                 predictions, 
                 size=targets.shape[-2:], 
                 mode='bilinear', 
                 align_corners=False
             )
-        
-        dice_loss = self.dice_loss(predictions, targets)
-        focal_loss = self.focal_loss(predictions, targets)
-        tversky_loss = self.tversky_loss(predictions, targets)
-        
-        total_loss = (
-            self.weights['dice'] * dice_loss +
-            self.weights['focal'] * focal_loss +
-            self.weights['tversky'] * tversky_loss
-        )
-        
-        return {
-            'dice': dice_loss,
-            'focal': focal_loss,
-            'tversky': tversky_loss,
-            'total': total_loss
-        }
+
+        losses = {}
+        total_loss = 0.0
+        if 'dice' in self.metrics:
+            dice_loss = self.dice_loss(predictions, targets)
+            losses['dice'] = dice_loss
+            total_loss += self.weights.get('dice', 0.0) * dice_loss
+        if 'focal' in self.metrics:
+            focal_loss = self.focal_loss(predictions, targets)
+            losses['focal'] = focal_loss
+            total_loss += self.weights.get('focal', 0.0) * focal_loss
+        if 'tversky' in self.metrics:
+            tversky_loss = self.tversky_loss(predictions, targets)
+            losses['tversky'] = tversky_loss
+            total_loss += self.weights.get('tversky', 0.0) * tversky_loss
+        losses['total'] = total_loss
+        return losses
 
 
 class SegmentationLoss(nn.Module):
@@ -229,15 +227,16 @@ class SegmentationLoss(nn.Module):
             self.bone_classification_weight * bone_classification_loss
         )
         
-        return {
+        out = {
             'total': total_loss,
             'segmentation': seg_losses['total'],
-            'dice': seg_losses['dice'],
-            'focal': seg_losses['focal'],
-            'tversky': seg_losses['tversky'],
             'object_existence': object_existence_loss,
             'bone_classification': bone_classification_loss
         }
+        for k in ['dice', 'focal', 'tversky']:
+            if k in seg_losses:
+                out[k] = seg_losses[k]
+        return out
     
     def _create_bone_labels(self, text_prompts: List[str], device: torch.device) -> torch.Tensor:
         """Create bone class labels from text prompts."""

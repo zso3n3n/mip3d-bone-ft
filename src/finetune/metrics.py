@@ -12,8 +12,9 @@ from scipy.spatial.distance import directed_hausdorff
 class SegmentationMetrics:
     """Segmentation metrics for evaluation."""
     
-    def __init__(self, smooth: float = 1e-7):
+    def __init__(self, smooth: float = 1e-7, metric_list: List[str] = None):
         self.smooth = smooth
+        self.metric_list = metric_list
     
     def dice_coefficient(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Calculate Dice coefficient."""
@@ -136,28 +137,36 @@ class SegmentationMetrics:
         """Compute metrics for a batch."""
         batch_size = predictions.size(0)
         
-        metrics = {
-            'dice': 0.0,
-            'iou': 0.0,
-            'sensitivity': 0.0,
-            'specificity': 0.0,
-            'hausdorff_distance': 0.0
-        }
+        if self.metric_list is None:            
+            metrics = {
+                'dice': 0.0,
+                'iou': 0.0,
+                'sensitivity': 0.0,
+                'specificity': 0.0,
+                'hausdorff_distance': 0.0
+            }
+        else:
+            metrics = {metric: 0.0 for metric in self.metric_list}
         
         for i in range(batch_size):
             pred = predictions[i]
             target = targets[i]
             
-            metrics['dice'] += self.dice_coefficient(pred, target).item()
-            metrics['iou'] += self.iou_score(pred, target).item()
-            metrics['sensitivity'] += self.sensitivity(pred, target).item()
-            metrics['specificity'] += self.specificity(pred, target).item()
-            metrics['hausdorff_distance'] += self.hausdorff_distance(pred, target) # Expensive - maybe remove               
+            if 'dice' in self.metric_list:
+                metrics['dice'] += self.dice_coefficient(pred, target).item()
+            if 'iou' in self.metric_list:
+                metrics['iou'] += self.iou_score(pred, target).item()
+            if 'sensitivity' in self.metric_list:
+                metrics['sensitivity'] += self.sensitivity(pred, target).item()
+            if 'specificity' in self.metric_list:
+                metrics['specificity'] += self.specificity(pred, target).item()
+            if 'hausdorff_distance' in self.metric_list:
+                metrics['hausdorff_distance'] += self.hausdorff_distance(pred, target),item()
         
-        # Average metrics
+        # Average metrics over batch
         for key in metrics:
             metrics[key] /= batch_size
-        
+
         return metrics
     
     def compute_class_metrics(self, predictions: List[torch.Tensor], targets: List[torch.Tensor], 

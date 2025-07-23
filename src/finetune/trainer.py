@@ -1,11 +1,16 @@
 """
 Fine-tuning trainer for MedImageParse3D bone segmentation model.
 Supports distributed training, MLflow logging
+Streams validation predictions to disk to avoid CPU OOM.
 """
 
+import scipy.ndimage
 import logging
 import time
+import random
 import torch
+import os
+import shutil
 import torch.nn as nn
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -32,6 +37,7 @@ class Trainer:
     - MLflow experiment tracking
     - Component-wise optimizer with different learning rates
     - Robust checkpointing and recovery
+    - Streaming validation predictions to disk
     """
     
     def __init__(
@@ -43,449 +49,439 @@ class Trainer:
         local_rank: int = 0,
         world_size: int = 1
     ):
-        """
-        Initialize trainer.
-        
-        Args:
-            model: The fine-tuned model (weights should already be loaded)
-            train_dataloader: Training data loader
-            val_dataloader: Validation data loader  
-            config: Training configuration
-            local_rank: Local rank for distributed training
-            world_size: Total number of processes
-        """
         self.model = model
         self.train_dataloader = train_dataloader
         self.val_dataloader = val_dataloader
         self.config = config
         self.local_rank = local_rank
 
-        # Use simplified logging
+        # logging
         self.logger = logging.getLogger()
 
-        # Use torch.distributed.get_world_size() if available, otherwise fallback to parameter
+        #set seed
+        random.seed(self.config.get('dataset', {}).get('seed', 123))
+
+        # world size
         if dist.is_initialized():
             self.world_size = dist.get_world_size()
         else:
             self.world_size = world_size
         self.device = torch.device(f'cuda:{local_rank}')
         
-        # Training state
+        # training state
         self.current_epoch = 0
         self.global_step = 0
         
-        # Initialize best_metric based on monitor_metric direction
+        # best metric tracking
         monitor_metric = config['training'].get('monitor_metric', 'val_dice_score')
         monitor_mode = config['training'].get('monitor_mode', 'max')
         self.best_metric = float('-inf') if monitor_mode == 'max' else float('inf')
         
-        # Setup DDP for distributed training
+        # setup DDP
         if self.local_rank == 0:
             self.logger.info("Setting up DDP for distributed training")
         self._setup_ddp()
         if self.local_rank == 0:
-            self.logger.info("DDP setup completed")
+            self.logger.info("✅ DDP setup completed")
         
-        # Setup loss and metrics
+        # loss & metrics
         if self.local_rank == 0:
             self.logger.info("Setting up loss function and metrics")
         self.loss_fn = SegmentationLoss(config['loss'])
-        self.metrics = SegmentationMetrics()
+        self.metrics = SegmentationMetrics(metric_list=config['evaluation'].get('metrics', None))
         if self.local_rank == 0:
-            self.logger.info("Loss function and metrics initialized")
+            self.logger.info("✅ Loss function and metrics initialized")
         
-        # Setup optimizer and scheduler (access underlying model if wrapped with DDP)
+        # optimizer & scheduler
         if self.local_rank == 0:
             self.logger.info("Setting up optimizer and scheduler")
-        
-        # Access the underlying model for parameter grouping
-        underlying_model = self.model.module if hasattr(self.model, 'module') else self.model
-        self.optimizer, self.scheduler = self._setup_optimizer_and_scheduler(underlying_model)
+        base_model = self.model.module if hasattr(self.model, 'module') else self.model
+        self.optimizer, self.scheduler = self._setup_optimizer_and_scheduler(base_model)
         if self.local_rank == 0:
-            self.logger.info("Optimizer and scheduler initialized")
+            self.logger.info("✅ Optimizer and scheduler initialized")
+
+        if self.local_rank == 0:
+            self.logger.debug("Optimizer parameter groups:")
+            for i, group in enumerate(self.optimizer.param_groups):
+                param_count = sum(p.numel() for p in group['params'])
+                self.logger.debug(f"  Group {i}: name={group.get('name', 'default')}, lr={group['lr']}, params={param_count}")
+            # Print all trainable parameters
+            trainable_params = [(n, p.shape) for n, p in self.model.named_parameters() if p.requires_grad]
+            self.logger.debug(f"Trainable parameters: {trainable_params}")
         
-        # Setup mixed precision training
+        # mixed precision
         self.use_amp = config['training'].get('mixed_precision', True)
         if self.use_amp:
             self.scaler = GradScaler()
             if self.local_rank == 0:
-                self.logger.info("Mixed precision training enabled")
+                self.logger.info("✅ Mixed precision training enabled")
         else:
             self.scaler = None
             if self.local_rank == 0:
                 self.logger.info("Mixed precision training disabled")
         
-        # Setup checkpointing
-        checkpoint_dir = config['training'].get('checkpoint_dir', './checkpoints')
-        self.checkpoint_dir = Path(checkpoint_dir)
+        # checkpoints
+        self.checkpoint_dir = Path(config['training'].get('checkpoint_dir', './checkpoints'))
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-        # Directory to save best validation predictions
-        predictions_dir = config['training'].get('predictions_dir')
-        if predictions_dir is not None:
-            self.predictions_dir = Path(predictions_dir)
-            if self.local_rank == 0:
-                self.predictions_dir.mkdir(parents=True, exist_ok=True)
-        else:
-            self.predictions_dir = None
-
-        # Storage for latest validation predictions
-        self.latest_predictions = []
-        
+        # where to stream out validation predictions
+        preds = config['training'].get('predictions_dir')
+        self.predictions_dir = Path(preds) if preds else None
+        if self.predictions_dir and self.local_rank == 0:
+            self.predictions_dir.mkdir(parents=True, exist_ok=True)
+    
     def _setup_ddp(self):
         """Setup Distributed Data Parallel."""
         self.model = self.model.to(self.device)
-        
         if self.world_size > 1:
-            # Get DDP config from training config
-            ddp_config = self.config['training'].get('ddp', {})
-            
-            # Enable static graph for better performance
+            ddp_conf = self.config['training'].get('ddp', {})
             self.model = DDP(
-                self.model, 
+                self.model,
                 device_ids=[self.local_rank],
-                find_unused_parameters=ddp_config.get('find_unused_parameters', False),
-                static_graph=ddp_config.get('static_graph', True),
-                gradient_as_bucket_view=ddp_config.get('gradient_as_bucket_view', True),
-                broadcast_buffers=ddp_config.get('broadcast_buffers', True),
-                bucket_cap_mb=ddp_config.get('bucket_cap_mb', 25)
+                find_unused_parameters=ddp_conf.get('find_unused_parameters', False),
+                static_graph=ddp_conf.get('static_graph', True),
+                gradient_as_bucket_view=ddp_conf.get('gradient_as_bucket_view', True),
+                broadcast_buffers=ddp_conf.get('broadcast_buffers', True),
+                bucket_cap_mb=ddp_conf.get('bucket_cap_mb', 25)
             )
             if self.local_rank == 0:
-                self.logger.info(f"DDP enabled with static graph on {self.world_size} processes")
+                self.logger.info(f"DDP enabled on {self.world_size} GPUs")
         else:
             if self.local_rank == 0:
-                self.logger.info("Single GPU training")
+                self.logger.info("Single-GPU training")
     
     def _setup_optimizer_and_scheduler(self, model):
-        """Setup optimizer with component-specific learning rates and scheduler."""
-        config = self.config['training']
-        component_lr = config['optimizer']['component_lr']
+        """Setup optimizer with component-specific LRs and scheduler."""
+        cfg = self.config['training']
+        comp_lr = cfg['optimizer']['component_lr']
+        frozen = self.config['model'].get('freeze_components', [])
+        assigned = set()
+        groups = []
         
-        # Get frozen components from model config
-        frozen_components = self.config['model'].get('freeze_components', [])
+        def add_group(params, lr, name):
+            newp = [p for p in params if id(p) not in assigned]
+            for p in newp:
+                assigned.add(id(p))
+            if newp:
+                groups.append({'params': newp, 'lr': lr, 'name': name})
         
-        # Track parameters that have been assigned to avoid duplicates
-        assigned_params = set()
-        param_groups = []
-        
-        # Helper function to add parameter group safely
-        def add_param_group(params, lr, name):
-            # Filter out already assigned parameters
-            new_params = []
-            for p in params:
-                if id(p) not in assigned_params:
-                    assigned_params.add(id(p))
-                    new_params.append(p)
-                else:
-                    if self.local_rank == 0:
-                        self.logger.warning(f"Parameter from {name} already assigned to another group, skipping")
-            
-            if new_params:  # Only add group if there are new parameters
-                param_groups.append({
-                    'params': new_params,
-                    'lr': float(lr),
-                    'name': name
-                })
-        
-        # Define component mappings
-        component_mappings = {
+        mapping = {
             'backbone': ['backbone'],
             'pixel_decoder': ['pixel_decoder'],
             'seg_predictor': ['seg_predictor'],
-            'text_encoder': ['seg_predictor.text_encoder'], 
+            'text_encoder': ['seg_predictor.text_encoder'],
             'language_encoder': ['seg_predictor.language_encoder'],
             'bone_classifier': ['bone_classifier'],
             'object_existence_head': ['object_existence_head']
         }
-        
-        # Add parameters for each component
-        for component_name, lr in component_lr.items():
-            if component_name == 'default':
+        for comp, lr in comp_lr.items():
+            if comp == 'default' or comp in frozen:
                 continue
-            
-            # Skip frozen components
-            if component_name in frozen_components:
-                if self.local_rank == 0:
-                    self.logger.info(f"Skipping frozen component: {component_name}")
-                continue
-
             lr = float(lr)
-
-            if component_name in component_mappings:
-                for module_path in component_mappings[component_name]:
-                    module = model
-                    for part in module_path.split('.'):
-                        if hasattr(module, part):
-                            module = getattr(module, part)
-                        else:
-                            module = None
-                            break
-                    
-                    if module is not None and hasattr(module, 'parameters'):
-                        # Only add parameters that require gradients
-                        params = [p for p in module.parameters() if p.requires_grad]
-                        if params:
-                            add_param_group(params, lr, component_name)
+            for path in mapping.get(comp, []):
+                mod = model
+                for part in path.split('.'):
+                    mod = getattr(mod, part, None)
+                    if mod is None:
+                        break
+                if mod:
+                    params = [p for p in mod.parameters() if p.requires_grad]
+                    if params:
+                        add_group(params, lr, comp)
         
-        # Collect remaining parameters for default group
-        all_assigned = set(assigned_params)
-        remaining_params = []
-        for p in model.parameters():
-            if p.requires_grad and id(p) not in all_assigned:
-                remaining_params.append(p)
+        # default group
+        rem = [p for p in model.parameters() if p.requires_grad and id(p) not in assigned]
+        if rem:
+            add_group(rem, float(comp_lr.get('default', 1e-4)), 'default')
         
-        if remaining_params:
-            param_groups.append({
-                'params': remaining_params,
-                'lr': float(component_lr.get('default', 1e-4)),
-                'name': 'default'
-            })
-        
-        # Log parameter group info
-        if self.local_rank == 0:
-            self.logger.info(f"Optimizer parameter groups:")
-            for group in param_groups:
-                self.logger.info(f"  {group['name']}: {len(group['params'])} parameters, lr={group['lr']}")
-        
-        # Create optimizer
-        optimizer = torch.optim.AdamW(
-            param_groups,
-            weight_decay=config['optimizer']['weight_decay'],
-            betas=config['optimizer']['betas'],
-            eps=config['optimizer']['eps']
+        opt = torch.optim.AdamW(
+            groups,
+            weight_decay=cfg['optimizer']['weight_decay'],
+            betas=cfg['optimizer']['betas'],
+            eps=cfg['optimizer']['eps']
         )
-        
-        # Create scheduler
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer,
-            T_max=config['scheduler'].get('T_max', config['max_epochs']),
-            eta_min=float(config['scheduler']['eta_min'])
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt,
+            T_max=cfg['scheduler'].get('T_max', cfg['max_epochs']),
+            eta_min=float(cfg['scheduler']['eta_min'])
         )
-        
-        return optimizer, scheduler
+        return opt, sched
     
     def train_epoch(self) -> Dict[str, float]:
-        """Train for one epoch."""
         self.model.train()
+        epoch_m = defaultdict(float)
+        n = len(self.train_dataloader)
+        start = time.time()
         
-        epoch_metrics = defaultdict(float)
-        num_batches = len(self.train_dataloader)
-        
-        start_time = time.time()
-        
-        for batch_idx, batch in enumerate(self.train_dataloader):
-            batch_start_time = time.time()
-            
-            # Move batch to device
+        for idx, batch in enumerate(self.train_dataloader):
+            bstart = time.time()
             batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
+
+            mask = batch['mask']
+            self.logger.debug(f"GT Mask stats: min={mask.min().item()}, max={mask.max().item()}, mean={mask.float().mean().item()}, dtype={mask.dtype}")
+
+            img = batch['image']
+            self.logger.debug(f"Input image stats: min={img.min().item()}, max={img.max().item()}, mean={img.mean().item()}, std={img.std().item()}")
+
             
-            # Forward pass with autocast
             with autocast(enabled=self.use_amp):
-                outputs = self.model(batch)
-                loss_dict = self.loss_fn(outputs, batch)
-                total_loss = loss_dict['total'] 
+                out = self.model(batch)
+                preds = out.get('pred_gmasks', out.get('predictions', {}).get('pred_gmasks'))
+        
+                if preds is not None:
+                    self.logger.debug(f"Raw preds stats: min={preds.min().item()}, max={preds.max().item()}, mean={preds.mean().item()}, dtype={preds.dtype}")
+                else:
+                    self.logger.warning("No predictions in train output; using zeros")
+                    preds = torch.zeros_like(batch['mask'])
+
+                losses = self.loss_fn(out, batch)
+                total = losses['total']
+
+            if not torch.isfinite(total) and self.local_rank == 0:
+                self.logger.error(f"Non-finite loss detected: {total}")
+                raise ValueError("Non-finite loss encountered!")
             
-            # Backward pass
             self.optimizer.zero_grad()
             if self.use_amp:
-                self.scaler.scale(total_loss).backward()
+                self.scaler.scale(total).backward()
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
             else:
-                total_loss.backward()
+                total.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
                 self.optimizer.step()
             
-            # Update metrics
             with torch.no_grad():
-                predictions = outputs.get('pred_gmasks', outputs.get('predictions', {}).get('pred_gmasks'))
-                if predictions is None:
-                    self.logger.warning("No predictions found in model output")
-                    predictions = torch.zeros_like(batch['mask'])
-                
-                batch_metrics = self.metrics.compute_batch_metrics(predictions, batch['mask'])
+                preds = out.get('pred_gmasks', out.get('predictions', {}).get('pred_gmasks'))
+                if preds is None:
+                    self.logger.warning("No predictions in train output; using zeros")
+                    preds = torch.zeros_like(batch['mask'])
+                else:
+                    preds = torch.sigmoid(preds)  # Convert logits to probabilities
 
-                # Store predictions for saving later (detach to avoid memory leak)
-                if self.predictions_dir is not None:
-                    for i in range(predictions.shape[0]):
-                        self.latest_predictions.append({
-                            'subject_id': batch['subject_id'][i],
-                            'bone_name': batch['bone_name'][i],
-                            'image': batch['image'][i].detach().cpu(),
-                            'mask': batch['mask'][i].detach().cpu(),
-                            'prediction': predictions[i].detach().cpu(),
-                        })
-                
-                # Accumulate metrics
-                for key, value in loss_dict.items():
-                    if torch.is_tensor(value):
-                        epoch_metrics[f'train_{key}_loss'] += value.item()
-                    else:
-                        epoch_metrics[f'train_{key}_loss'] += value
-                
-                for key, value in batch_metrics.items():
-                    epoch_metrics[f'train_{key}_score'] += value
+                bm = self.metrics.compute_batch_metrics(preds, batch['mask'])
+                for k, v in losses.items():
+                    epoch_m[f'train_{k}_loss'] += v.item() if torch.is_tensor(v) else v
+                for k, v in bm.items():
+                    epoch_m[f'train_{k}_score'] += v
             
-            # Log batch-level metrics
-            batch_time = time.time() - batch_start_time
-            log_interval = self.config['training'].get('log_every_n_steps', self.config['training'].get('log_interval', 50))
-            if self.local_rank == 0 and batch_idx % log_interval == 0:
-                self.logger.info(
-                    f"Epoch {self.current_epoch}, Batch {batch_idx}/{num_batches}, "
-                    f"Loss: {total_loss.item():.4f}, Time: {batch_time:.2f}s"
-                )
+            if self.local_rank == 0 and idx % self.config['training'].get('log_every_n_steps', 50) == 0:
+                self.logger.info(f"E{self.current_epoch} B{idx}/{n} Loss {total:.4f} Time {time.time()-bstart:.2f}s")
             
             self.global_step += 1
         
-        # Average metrics over batches
-        for key in epoch_metrics:
-            epoch_metrics[key] /= num_batches
-        
-        # Update learning rate
+        # average + LR step
+        for k in epoch_m:
+            epoch_m[k] /= n
         self.scheduler.step()
-        
-        epoch_time = time.time() - start_time
         if self.local_rank == 0:
-            self.logger.info(f"Training epoch {self.current_epoch} completed in {epoch_time:.2f}s")
-        
-        return dict(epoch_metrics)
+            self.logger.info(f"Train epoch {self.current_epoch} done in {time.time()-start:.2f}s")
+        return dict(epoch_m)
     
     def validate_epoch(self) -> Dict[str, float]:
-        """Validate for one epoch."""
+        """Run validation only to compute metrics (no streaming here)."""
+        self.model.eval()
+        epoch_m = defaultdict(float)
+        n = len(self.val_dataloader)
+        start = time.time()
+
+        log_every = self.config['training'].get('log_every_n_steps', 50)
+
+        with torch.no_grad():
+            for idx, batch in enumerate(self.val_dataloader):
+                bstart = time.time()
+                batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
+
+                with autocast(enabled=self.use_amp):
+                    out = self.model(batch)
+                    losses = self.loss_fn(out, batch)
+                total = losses['total'] if 'total' in losses else list(losses.values())[0]
+
+                preds = out.get('pred_gmasks', out.get('predictions', {}).get('pred_gmasks'))
+                if preds is None:
+                    self.logger.warning("No predictions in val output; using zeros")
+                    preds = torch.zeros_like(batch['mask'])
+                else:
+                    preds = torch.sigmoid(preds)  # Convert logits to probabilities
+
+                bm = self.metrics.compute_batch_metrics(preds, batch['mask'])
+                for k, v in losses.items():
+                    epoch_m[f'val_{k}_loss'] += v.item() if torch.is_tensor(v) else v
+                for k, v in bm.items():
+                    epoch_m[f'val_{k}_score'] += v
+
+                if self.local_rank == 0 and idx % log_every == 0:
+                    self.logger.info(f"E{self.current_epoch} B{idx}/{n} ValLoss {total:.4f} Time {time.time()-bstart:.2f}s")
+
+        for k in epoch_m:
+            epoch_m[k] /= n
+        if self.local_rank == 0:
+            self.logger.info(f"Val epoch {self.current_epoch} done in {time.time()-start:.2f}s")
+        return dict(epoch_m)
+    
+    def save_predictions(self):
+        """
+        Save subjects' full image, GT mask, and prediction as volumes for viewer compatibility.
+        Optimized: single pass for metadata and predictions, early filtering, batch filtering.
+        """
+        if not self.predictions_dir:
+            if self.local_rank == 0:
+                self.logger.warning("No predictions_dir configured, skipping prediction saving")
+            return
+
+        # Clear out predictions if exist
+        if self.local_rank == 0:
+            if self.predictions_dir.exists():
+                self.logger.info(f"Clearing existing predictions in {self.predictions_dir}")
+                shutil.rmtree(self.predictions_dir, ignore_errors=True)
+            self.predictions_dir.mkdir(parents=True, exist_ok=True)
+            self.logger.info(f"Saving predictions to {self.predictions_dir}")
+
+        num_subjects = self.config['dataset'].get('validation_subject_viewer', 10)
+        self.logger.info(f"Streaming out {num_subjects} random predictions to disk for viewing…")
         self.model.eval()
 
-        epoch_metrics = defaultdict(float)
-        num_batches = len(self.val_dataloader)
+        # 1. First pass: collect all subject IDs and slice indices
+        subject_slices = defaultdict(set)
+        subject_image_paths = {}
+        subject_mask_paths = defaultdict(dict)
+        for batch in self.val_dataloader:
+            for i in range(len(batch['subject_id'])):
+                subj = str(batch['subject_id'][i])
+                z = int(batch['slice_idx'][i].item())
+                subject_slices[subj].add(z)
+                if subj not in subject_image_paths:
+                    subject_image_paths[subj] = batch['image_path'][i] if 'image_path' in batch else None
+                bone = str(batch['bone_name'][i])
+                if (bone not in subject_mask_paths[subj]) and ('mask_path' in batch):
+                    subject_mask_paths[subj][bone] = batch['mask_path'][i]
 
-        # Reset latest predictions storage
-        self.latest_predictions = []
+        # 2. Random sampling of subjects
+        all_subjects = list(subject_slices.keys())
+        if num_subjects is not None and num_subjects < len(all_subjects):
+            selected_subjects = set(random.sample(all_subjects, num_subjects))
+        else:
+            selected_subjects = set(all_subjects)
         
-        start_time = time.time()
-        
+        if self.local_rank == 0:
+            self.logger.info(f"Saving predictions for subjects: {selected_subjects}")
+
+        # 3. Precompute number of slices for each subject
+        subject_num_slices = {subj: max(zs) + 1 for subj, zs in subject_slices.items()}
+
+        # 4. Copy original image to subject dir
+        for subj in selected_subjects:
+            subj_dir = self.predictions_dir / subj
+            subj_dir.mkdir(parents=True, exist_ok=True)
+            orig_img_path = subject_image_paths.get(subj)
+            if orig_img_path is not None and os.path.exists(orig_img_path):
+                self.logger.info(f"Subject {subj}: image path in metadata: {orig_img_path}")
+                shutil.copy(orig_img_path, str(subj_dir / "image.nii.gz"))
+            else:
+                self.logger.warning(f"Original image not found for subject {subj}, skipping copy.")
+
+        # 5. Single pass: accumulate predictions and metadata for selected subjects only
+        subject_pred_masks = {}
         with torch.no_grad():
-            for batch_idx, batch in enumerate(self.val_dataloader):
-                # Move batch to device
-                batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
-                
-                # Forward pass
-                with autocast(enabled=self.use_amp):
-                    outputs = self.model(batch)
-                    loss_dict = self.loss_fn(outputs, batch)
-                
-                # Update metrics
-                predictions = outputs.get('pred_gmasks', outputs.get('predictions', {}).get('pred_gmasks'))
-                if predictions is None:
-                    self.logger.warning("No predictions found in model output")
-                    predictions = torch.zeros_like(batch['mask'])
-                
-                batch_metrics = self.metrics.compute_batch_metrics(predictions, batch['mask'])
-                
-                # Accumulate metrics
-                for key, value in loss_dict.items():
-                    if torch.is_tensor(value):
-                        epoch_metrics[f'val_{key}_loss'] += value.item()
-                    else:
-                        epoch_metrics[f'val_{key}_loss'] += value
-                
-                for key, value in batch_metrics.items():
-                    epoch_metrics[f'val_{key}_score'] += value
+            for batch in self.val_dataloader:
+                # Filter batch for selected subjects
+                batch_subjects = [str(sid) for sid in batch['subject_id']]
+                if not any(subj in selected_subjects for subj in batch_subjects):
+                    continue  # Skip batch if no selected subjects
 
-                # Store predictions for saving later (detach to avoid memory leak)
-                if self.predictions_dir is not None:
-                    batch_size = predictions.shape[0]
-                    for i in range(batch_size):
-                        self.latest_predictions.append({
-                            'subject_id': batch['subject_id'][i],
-                            'bone_name': batch['bone_name'][i],
-                            'image': batch['image'][i].detach().cpu(),
-                            'mask': batch['mask'][i].detach().cpu(),
-                            'prediction': predictions[i].detach().cpu(),
-                        })
-        
-        # Average metrics over batches
-        for key in epoch_metrics:
-            epoch_metrics[key] /= num_batches
-        
-        epoch_time = time.time() - start_time
-        if self.local_rank == 0:
-            self.logger.info(f"Validation epoch {self.current_epoch} completed in {epoch_time:.2f}s")
-        
-        return dict(epoch_metrics)
-    
-    def train(self, num_epochs: int):
-        """Main training loop."""
-        if self.local_rank == 0:
-            self.logger.info(f"Starting main training loop for {num_epochs} epochs")
-        
-        try:
-            for epoch in range(num_epochs):
-                self.current_epoch = epoch
-                
-                # Set sampler epoch for distributed training
-                if hasattr(self.train_dataloader, 'sampler') and hasattr(self.train_dataloader.sampler, 'set_epoch'):
-                    self.train_dataloader.sampler.set_epoch(epoch)
-                
-                # Train epoch
-                train_metrics = self.train_epoch()
-                
-                # Validate epoch
-                val_metrics = self.validate_epoch()
-                
-                # Combine metrics
-                all_metrics = {**train_metrics, **val_metrics}
-                
-                # Log metrics
+                batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
+
+                with autocast(enabled=self.use_amp):
+                    out = self.model(batch)
+                preds = out.get('pred_gmasks', out.get('predictions', {}).get('pred_gmasks'))
+                if preds is None:
+                    if self.local_rank == 0:
+                        self.logger.warning("No predictions in batch; using zeros")
+                        raise ValueError("No predictions found in model output")
+                else:
+                    preds = torch.sigmoid(preds)  # Convert logits to probabilities
+
+                batch_size = preds.shape[0]
+                for i in range(batch_size):
+                    subj = str(batch['subject_id'][i])
+                    if subj not in selected_subjects:
+                        continue  # Only process selected subjects
+
+                    bone = str(batch['bone_name'][i])
+                    z = int(batch['slice_idx'][i].item())
+
+                    pred_np = preds[i].detach().cpu().numpy()
+                    pred_np = np.squeeze(pred_np)  # Remove all singleton dimensions
+
+                    if self.local_rank == 0:
+                        self.logger.info(f"{subj} {bone} raw preds: min={preds[i].min()}, max={preds[i].max()}, mean={preds[i].mean()}, nonzero={(preds[i]>0).sum()}")
+
+                    # Threshold to binary mask
+                    pred_np = (pred_np > 0.5).astype(np.uint8)
+
+                    # Initialize accumulator before shape check/assignment
+                    if (subj, bone) not in subject_pred_masks:
+                        if pred_np.ndim != 2:
+                            raise ValueError(f"Expected 2D mask after squeeze, got shape {pred_np.shape} for subject {subj}, bone {bone}, slice {z}")
+                        H, W = pred_np.shape
+                        D = subject_num_slices[subj]
+                        subject_pred_masks[(subj, bone)] = np.zeros((H, W, D), dtype=np.uint8)
+
+                    # Shape check before assignment
+                    if pred_np.shape != subject_pred_masks[(subj, bone)][:, :, z].shape:
+                        self.logger.error(
+                            f"Shape mismatch: pred_np {pred_np.shape} vs accumulator {subject_pred_masks[(subj, bone)][:, :, z].shape} "
+                            f"for subject {subj}, bone {bone}, slice {z}"
+                        )
+                        raise ValueError(
+                            f"Shape mismatch: pred_np {pred_np.shape} vs accumulator {subject_pred_masks[(subj, bone)][:, :, z].shape} "
+                            f"for subject {subj}, bone {bone}, slice {z}"
+                        )
+
+                    subject_pred_masks[(subj, bone)][:, :, z] = pred_np.astype(np.uint8)
+
+        # 6. Resample and save predictions for each mask
+        for (subj, bone), pred_vol in subject_pred_masks.items():
+            if subj in selected_subjects:
                 if self.local_rank == 0:
-                    self._log_epoch_metrics(all_metrics)
-                
-                # Save checkpoint
-                if self.local_rank == 0:
-                    save_interval = self.config['training'].get('save_every_n_epochs', 1)
-                    monitor_metric = self.config['training'].get('monitor_metric', 'val_dice_score')
-                    monitor_mode = self.config['training'].get('monitor_mode', 'max')
-                    
-                    # Get the current value of the monitored metric
-                    current_metric = val_metrics.get(monitor_metric, float('-inf') if monitor_mode == 'max' else float('inf'))
-                    
-                    # Check if current metric is better than best
-                    if monitor_mode == 'max':
-                        is_best = current_metric > self.best_metric
-                    else:  # monitor_mode == 'min'
-                        is_best = current_metric < self.best_metric
-                    
-                    if is_best:
-                        self.best_metric = current_metric
-                    
-                    # Save if it's the right interval AND if it's the best model
-                    if (epoch + 1) % save_interval == 0 and is_best:
-                        self.save_checkpoint(epoch, all_metrics)
-                        self._save_best_predictions()
-                
-                # Synchronize processes
-                if self.world_size > 1:
-                    dist.barrier()
-        
-        except Exception as e:
-            if self.local_rank == 0:
-                self.logger.error(f"Training failed: {e}")
-            raise e
+                    self.logger.info(f"Saving predictions for subject {subj}, bone {bone} with shape {pred_vol.shape}")
+                subj_dir = self.predictions_dir / subj
+                # Copy original GT mask
+                orig_mask_path = subject_mask_paths.get(subj, {}).get(bone)
+                if orig_mask_path is not None and os.path.exists(orig_mask_path):
+                    shutil.copy(orig_mask_path, str(subj_dir / f"{bone}_mask.nii.gz"))
+                    orig_mask_nii = nib.load(orig_mask_path)
+                    orig_shape = orig_mask_nii.shape
+                    orig_affine = orig_mask_nii.affine
+                else:
+                    self.logger.warning(f"Original mask not found for subject {subj}, bone {bone}, skipping copy.")
+                    orig_shape = pred_vol.shape
+                    orig_affine = np.eye(4)
+                # Resample prediction to original shape (nearest)
+                pred_resampled = scipy.ndimage.zoom(
+                    pred_vol,
+                    [orig_shape[0]/pred_vol.shape[0],
+                    orig_shape[1]/pred_vol.shape[1],
+                    orig_shape[2]/pred_vol.shape[2]],
+                    order=0
+                )
+                # Save prediction mask
+                nib.save(nib.Nifti1Image(pred_resampled, orig_affine), str(subj_dir / f"{bone}_pred_mask.nii.gz"))
     
     def _log_epoch_metrics(self, metrics: Dict[str, float]):
-        """Log metrics for the current epoch."""
-        # Log to console
-        metric_str = " | ".join([f"{k}: {v:.4f}" for k, v in metrics.items()])
-        self.logger.info(f"Epoch {self.current_epoch} - {metric_str}")
-        
+        self.logger.info(f"Logging epoch {self.current_epoch} metrics {self.config['evaluation'].get('metrics', 'Not Found')} to MLflow")
         try:
             mlflow.log_metrics(metrics, step=self.current_epoch)
+            self.logger.info(f"✅ MLflow log successful")
         except Exception as e:
-            self.logger.warning(f"Failed to log metrics to MLflow: {e}")
+            self.logger.warning(f"MLflow log failed: {e}")
     
     def save_checkpoint(self, epoch: int, metrics: Dict[str, float]):
-        """Save training checkpoint."""
-        # Get the underlying model (unwrap DDP if necessary)
-        model_to_save = self.model.module if hasattr(self.model, 'module') else self.model
         
-        checkpoint = {
+        model_to_save = self.model.module if hasattr(self.model, 'module') else self.model
+        chk = {
             'epoch': epoch,
             'model_state_dict': model_to_save.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
@@ -495,82 +491,74 @@ class Trainer:
             'global_step': self.global_step,
             'best_metric': self.best_metric
         }
+        if self.use_amp and self.scaler:
+            chk['scaler_state_dict'] = self.scaler.state_dict()
         
-        if self.use_amp and self.scaler is not None:
-            checkpoint['scaler_state_dict'] = self.scaler.state_dict()
-        
-        # Save
-        checkpoint_path = self.checkpoint_dir / f"checkpoint_epoch_{epoch}.pt"
-        torch.save(checkpoint, checkpoint_path)
-        self.logger.info(f"Checkpoint saved: {checkpoint_path} on epoch {epoch}")
-
+        path = self.checkpoint_dir / f"checkpoint_epoch_{epoch}.pt"
+        torch.save(chk, path)
     
     def load_checkpoint(self, checkpoint_path: str):
-        """Load training checkpoint for resuming training."""
-        checkpoint = torch.load(checkpoint_path, map_location=self.device)
-        
-        # Load model state
+        chk = torch.load(checkpoint_path, map_location=self.device)
         model_to_load = self.model.module if hasattr(self.model, 'module') else self.model
-        model_to_load.load_state_dict(checkpoint['model_state_dict'])
+        model_to_load.load_state_dict(chk['model_state_dict'])
+        self.optimizer.load_state_dict(chk['optimizer_state_dict'])
+        self.scheduler.load_state_dict(chk['scheduler_state_dict'])
+        self.current_epoch = chk['epoch'] + 1
+        self.global_step = chk['global_step']
+        self.best_metric = chk['best_metric']
+        if self.use_amp and self.scaler and 'scaler_state_dict' in chk:
+            self.scaler.load_state_dict(chk['scaler_state_dict'])
+        self.logger.info(f"Resumed from checkpoint {checkpoint_path} at epoch {self.current_epoch}")
+
+
+    def train(self, num_epochs: int):
+        if self.local_rank == 0:
+            self.logger.info(f"Starting training for {num_epochs} epochs")
         
-        # Load optimizer and scheduler
-        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        try:
+            for epoch in range(num_epochs):
+                self.current_epoch = epoch
+                # set DDP seed
+                if hasattr(self.train_dataloader, 'sampler') and hasattr(self.train_dataloader.sampler, 'set_epoch'):
+                    self.train_dataloader.sampler.set_epoch(epoch)
+                
+                train_m = self.train_epoch()
+                val_m   = self.validate_epoch()
+
+                all_m   = {**train_m, **val_m}
+                
+                if self.local_rank == 0:
+                    self._log_epoch_metrics(all_m)
+
+                if self.local_rank == 0:
+                    save_int = self.config['training'].get('save_every_n_epochs', 1)
+                    mon     = self.config['training'].get('monitor_metric', 'val_dice_score')
+                    mode    = self.config['training'].get('monitor_mode', 'max')
+                    cur     = val_m.get(mon, float('-inf') if mode=='max' else float('inf'))
+                    improved = (cur > self.best_metric) if mode=='max' else (cur < self.best_metric)
+
+                    # Always save if best
+                    if improved:
+                        self.logger.info(f"🥇 New best {mon}: {cur:.4f} (prev: {self.best_metric:.4f}), saving checkpoint and predictions.")
+                        self.best_metric = cur
+                        self.save_checkpoint(epoch, all_m)
+                        self.save_predictions()
+                        self.logger.info(f"Checkpoint and predictions saved for new best model.")
+
+                    # Also save every N epochs (if not already saved as best)
+                    elif (epoch + 1) % save_int == 0:
+                        self.logger.info(f"⏱️ Periodic checkpoint at epoch {epoch+1} (every {save_int} epochs).")
+                        self.save_checkpoint(epoch, all_m)
+                        self.save_predictions()
+                        self.logger.info(f"Periodic checkpoint and predictions saved.")
+
+                    else:
+                        self.logger.info(f"✖️ No Checkpoint saved. Current {mon}: {cur:.4f}, best: {self.best_metric:.4f}.")
+                
+                if self.world_size > 1:
+                    dist.barrier()
         
-        # Load training state
-        self.current_epoch = checkpoint['epoch'] + 1
-        self.global_step = checkpoint['global_step']
-        self.best_metric = checkpoint['best_metric']
-        
-        # Load scaler if using mixed precision
-        if self.use_amp and self.scaler is not None and 'scaler_state_dict' in checkpoint:
-            self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
-        
-        self.logger.info(f"Checkpoint loaded from {checkpoint_path}")
-        self.logger.info(f"Resuming from epoch {self.current_epoch}, global step {self.global_step}")
-
-    def _save_best_predictions(self):
-        """Save validation predictions for the current best model as 3D volumes."""
-        if not self.latest_predictions:
-            self.logger.warning("No predictions to save. Skipping best predictions saving.")
-            return
-
-        self.logger.info("Saving best validation predictions...")
-
-        # Group predictions by subject and bone
-        grouped = defaultdict(lambda: defaultdict(list))
-        images = defaultdict(list)
-        masks = defaultdict(lambda: defaultdict(list))
-
-        for item in self.latest_predictions:
-            subject_id = item['subject_id']
-            bone_name = item['bone_name']
-            # Each prediction is a 2D slice, shape (H, W)
-            grouped[subject_id][bone_name].append(torch.sigmoid(item['prediction']).squeeze().numpy())
-            masks[subject_id][bone_name].append(item['mask'].squeeze().numpy())
-            images[subject_id].append(item['image'].squeeze().numpy())
-
-        for subject_id in grouped:
-            subject_dir = self.predictions_dir / subject_id
-            subject_dir.mkdir(parents=True, exist_ok=True)
-
-            # Save image volume (assume all slices are stacked along last axis)
-            img_volume = np.stack(images[subject_id], axis=-1)  # shape (H, W, D)
-            img_path = subject_dir / 'image.nii.gz'
-            if not img_path.exists():
-                nib.save(nib.Nifti1Image(img_volume, np.eye(4)), img_path)
-
-            for bone_name in grouped[subject_id]:
-                # Stack mask and prediction slices into 3D volumes
-                mask_volume = np.stack(masks[subject_id][bone_name], axis=-1)
-                pred_volume = np.stack(grouped[subject_id][bone_name], axis=-1)
-                pred_bin = (pred_volume > 0.5).astype(np.uint8)
-
-                gt_path = subject_dir / f"{bone_name}_mask.nii.gz"
-                pred_path = subject_dir / f"pred_{bone_name}_mask.nii.gz"
-
-                nib.save(nib.Nifti1Image(mask_volume.astype(np.uint8), np.eye(4)), gt_path)
-                nib.save(nib.Nifti1Image(pred_bin, np.eye(4)), pred_path)
-
-        self.logger.info(f"Best predictions saved to {self.predictions_dir}")
-
+        except Exception as e:
+            if self.local_rank == 0:
+                self.logger.error(f"Training failed at epoch {self.current_epoch}: {e}")
+            raise
