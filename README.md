@@ -19,26 +19,20 @@ This repository implements a data preprocessing and model fine-tuning pipeline f
 mip3d-bone-ft/
 ├── README.md
 ├── LICENSE.md
-├── 00_upload_data.sh                   # Script to upload raw data to Azure
-├── 01_preprocess.sh                    # Main data preprocessing pipeline
-├── 02_get_model.sh                     # Download pre-trained model
-├── data/                               # Local data storage
-│   └── TotalSegmentator_v201.zip       # Raw TotalSegmentator dataset
-├── envs/                               # Environment configurations
+├── Makefile
+├── .env                                # You need to populate this
+├── envs/
 │   ├── data_prep_env.yaml              # Azure ML environment for preprocessing
+│   ├── finetune_env.yaml               # AzureML Finetuning environment
 │   └── local_conda.yaml                # Local development environment
-├── model/                              # Model artifacts and configurations
-│   └── MedImageParse3D/                # Pre-trained model directory
-│       └── mlflow_model_folder/        # MLflow packaged model
-├── scripts/                            # Utility scripts
-│   ├── download_sample.sh              # Download sample data for local testing
-│   └── view_nii.py                     # Interactive NIfTI file viewer
-└── src/                                # Source code
-    ├── data_prep/                      # Data preprocessing modules
-    │   ├── data_prep_job.yaml          # Azure ML job configuration
-    │   ├── extract_ksh.py              # Main extraction script
-    │   └── parallel_extract_ksh.py     # Parallelized extraction script
-    └── finetune/                       # Model fine-tuning modules (placeholder)
+├── model/
+│   └── MedImageParse3D/...             # Base model
+├── scripts/
+│   ├── ...                             # Makefile support
+│   └── view_nii.py                     # Nifti 3D image viewer
+├── src/
+│   ├── data_prep/                      # Initial data prep job source code
+│   └── finetune/                       # Finetune job source code
 ```
 
 ## Getting Started
@@ -46,72 +40,59 @@ mip3d-bone-ft/
 ### Prerequisites
 
 - Azure CLI installed and configured
-- Access to an Azure Machine Learning workspace
+- Access to an Azure Machine Learning workspace (including Storage Data Contributor Role enabled)
+- AzureML GPU compute cluster w/ managed identity (preferably A100 or better)
 - Python 3.9+ with conda/pip
 
 ### Environment Setup
 
-1. **Clone the repository**:
-   ```bash
-   git clone <repository-url>
-   cd mip3d-bone-ft
-   ```
-
-2. **Set up environment variables**:
-   Create a `.env` file in the root directory:
-   ```bash
-   RESOURCE_GROUP=your-resource-group
-   WORKSPACE_NAME=your-aml-workspace
-   AZUREML_CPU_CLUSTER=your-compute-cluster
-   ```
-
-3. **Configure Azure CLI**:
-   ```bash
-   az login
-   source .env
-   az configure --defaults group=$RESOURCE_GROUP workspace=$WORKSPACE_NAME
-   ```
-
-### Data Processing Pipeline
-
-#### Step 1: Upload Raw Data
+1. **Setup local conda virtual env**:
 ```bash
-./00_upload_data.sh
+# Create and activate the local development environment
+conda env create -f envs/local_conda.yaml
+conda activate mip3d-bone-ft-local
 ```
-Uploads the TotalSegmentator v2.01 dataset to Azure ML as a data asset.
 
-#### Step 2: Preprocess Data
+## Data Processing Pipeline
+
+> **Note:** The provided `Makefile` is designed to help speed up common operations. However, the make commands call scripts that may require adjustment depending on your environment (e.g., Python/conda path, Azure CLI login, or storage access). Review and tweak the scripts or Makefile targets as needed for your setup.
+
+#### Entire data preprocessing flow
+
 ```bash
-./01_preprocess.sh
+make download-data
+
+make upload-data
+
+make preprocess
+
+make download-model
+
+make upload-model
 ```
-Runs the preprocessing pipeline that:
-- Creates the Azure ML environment
-- Executes the data extraction job
-- Filters TotalSegmentator data for knee, shoulder, and hip regions
-- Combines individual bone segmentations into joint-specific masks
-- Creates a new data asset with processed image/mask pairs
 
-#### Step 3: Download Model
-```bash
-./02_get_model.sh
-```
-Downloads and sets up the pre-trained MedImageParse3D model.
+### Data Processing Details
 
-## Finetuning
-
-The `src/finetune/` directory is intended for scripts and modules related to fine-tuning the MedImageParse3D model on the preprocessed datasets. This is where the transfer learning process will be implemented to adapt the model for specialized bone segmentation tasks.
-
-## Data Processing Details
-
-The preprocessing pipeline (`extract_ksh.py` and `parallel_extract_ksh.py`) performs the following operations:
+The preprocessing pipeline (`parallel_extract_ksh.py`) performs the following operations:
 
 1. **Data Extraction**: Processes TotalSegmentator v2.01 zip files containing CT scans and individual bone segmentations
 2. **Joint Grouping**: Combines related bones into anatomical joint regions:
    - **Knee**: femur, tibia, patella (left/right)
    - **Shoulder**: humerus, scapula, clavicle (left/right)  
    - **Hip**: femur, hip bones, pelvis
-3. **Mask Creation**: Generates binary masks for each joint category
-4. **Output Structure**: Creates organized datasets with image/mask pairs for each joint type
+3. **Output Structure**: Creates organized datasets with image/mask pairs for each joint type
+
+## Finetuning
+
+#### Step 1: Setup
+- Edit `src/finetune/config.yaml` to set your desired finetuning parameters (e.g., learning rate, batch size, epochs, data paths, etc.).
+- Edit `src/finetune/ft_job.yaml` to configure AzureML job parameters (e.g., compute target, environment, input/output datasets, and job name).
+
+#### Step 2: Run Job
+```bash
+make finetune
+```
+
 
 ## Azure ML Integration
 
@@ -129,27 +110,14 @@ The project uses Azure Machine Learning for:
 
 ## Scripts
 
-The `scripts/` directory contains utility scripts for local development and testing:
-- `download_sample.sh`: Downloads a small sample of the data for quick local testing and validation.
-- `view_nii.py`: An interactive viewer to inspect NIfTI files (`.nii.gz`) locally.
-
-## Dependencies
-
-Key Python packages:
-- `nibabel`: Medical image I/O
-- `numpy`: Numerical computing
-- `pathlib`: Path handling
-- `zipfile`: Archive processing
-
-See `envs/data_prep_env.yaml` for complete environment specification.
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Test thoroughly
-5. Submit a pull request
+The `scripts/` directory contains utility scripts for local development and Azure ML integration:
+- `create_data_env.sh`, `create_finetune_env.sh`: Set up conda environments for data prep and finetuning
+- `download_data.sh`, `download_model.sh`: Download datasets and models
+- `download_prediction_viewer_sample.sh`, `download_viewer_sample.sh`: Download sample data for local testing
+- `finetune.sh`: Run model finetuning pipeline
+- `preprocess.sh`: Run data preprocessing pipeline
+- `upload_data_to_aml.sh`, `upload_model_to_aml.sh`: Upload data and models to Azure ML
+- `view_nii.py`: Interactive NIfTI file viewer
 
 ## License
 
@@ -159,20 +127,3 @@ See `LICENSE.md` for license information.
 
 - [TotalSegmentator](https://github.com/wasserth/TotalSegmentator) for the comprehensive anatomical segmentation dataset
 - [MedImageParse3D](https://github.com/microsoft/MedImageParse) for the foundation model
-- Azure Machine Learning for cloud infrastructure and MLOps capabilities
-
-## Viewing NIfTI Files
-
-A utility script is provided to view `.nii.gz` files locally.
-
-### Usage
-
-```bash
-python scripts/view_nii.py <path_to_nii_file>
-```
-
-- The script launches an interactive Python-based NIfTI viewer.
-
-### Prerequisites
-
-- The local conda environment (`envs/local_conda.yaml`) must be active to ensure `nibabel` and `matplotlib` are available.
