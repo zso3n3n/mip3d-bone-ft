@@ -12,7 +12,7 @@ training:
   
   # Distributed training
   distributed: true
-  world_size: 8  # 2 nodes × 4 GPUs each
+  world_size: 16  # 2 nodes × 8 GPUs each
   use_amp: true
 
   # Checkpointing
@@ -125,7 +125,7 @@ evaluation:
   metrics: ["dice", "iou", "sensitivity", "specificity"] # ["dice","iou", "sensitivity", "specificity", "hausdorff_distance"]
 
 data_loading:
-  num_workers: 16
+  num_workers: 32
   pin_memory: true
   persistent_workers: true
   prefetch_factor: 8

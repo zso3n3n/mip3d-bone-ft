@@ -10,22 +10,21 @@ az configure --defaults group=$RESOURCE_GROUP workspace=$WORKSPACE_NAME
 export BLOB_NAME="raw/TotalSegmentator_v201.zip"
 
 # Get the storage account and container details for the datastore
-STORAGE_ACCOUNT=$(az ml datastore show --name $AZUREML_DATASTORE --resource-group $RESOURCE_GROUP --workspace-name $WORKSPACE_NAME --subscription $SUBSCRIPTION_ID --query "account_name" -o tsv)
 CONTAINER_NAME=$(az ml datastore show --name $AZUREML_DATASTORE --resource-group $RESOURCE_GROUP --workspace-name $WORKSPACE_NAME --subscription $SUBSCRIPTION_ID --query "container_name" -o tsv)
 
 # Use azcopy to upload the file
-exp_date=$(date -u -d "+10 days" +%Y-%m-%dT%H:%MZ)
+exp_date=$(date -u -d "+10 days" +%Y-%m-%d)
 sas=$(az storage blob generate-sas \
-  --account-name $STORAGE_ACCOUNT \
+  --account-name $STORAGE_ACCOUNT_NAME \
   --container-name $CONTAINER_NAME \
   --name $BLOB_NAME \
   --permissions cw \
-  --expiry $exp_date \
+  --expiry 2025-08-01 \
   -o tsv)
 
 azcopy copy \
   "data/TotalSegmentator_v201.zip" \
-  "https://${STORAGE_ACCOUNT}.blob.core.windows.net/${CONTAINER_NAME}/${BLOB_NAME}?${sas}" \
+  "https://${STORAGE_ACCOUNT_NAME}.blob.core.windows.net/${CONTAINER_NAME}/${BLOB_NAME}?${sas}" \
   --overwrite=true
 
 # Register the uploaded blob as an Azure ML dataset
