@@ -170,17 +170,14 @@ class ComboLoss(nn.Module):
 class SegmentationLoss(nn.Module):
     """Complete segmentation loss including auxiliary losses."""
     
-    def __init__(self, config: Dict):
+    def __init__(self, config: Dict, pos_weight: float = 1.0):
         super().__init__()
         self.config = config
-        
         # Main segmentation loss
         self.segmentation_loss = ComboLoss(config['segmentation_loss'])
-        
-        # Object existence loss
-        self.object_existence_loss = nn.BCEWithLogitsLoss()
+        # Object existence loss with pos_weight for class imbalance
+        self.object_existence_loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight))
         self.object_existence_weight = config.get('object_existence_weight', 0.1)
-        
         # Bone classification loss
         self.bone_classification_loss = nn.CrossEntropyLoss(
             label_smoothing=config.get('bone_classification_loss_smoothing', 0.0)

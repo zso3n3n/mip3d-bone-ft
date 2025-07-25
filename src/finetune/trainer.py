@@ -54,6 +54,8 @@ class Trainer:
         self.val_dataloader = val_dataloader
         self.config = config
         self.local_rank = local_rank
+        self.global_rank = dist.get_rank() if dist.is_initialized() else 0
+        self.best_epoch = None
 
         # logging
         self.logger = logging.getLogger()
@@ -73,61 +75,49 @@ class Trainer:
         self.global_step = 0
         
         # best metric tracking
-        monitor_metric = config['training'].get('monitor_metric', 'val_dice_score')
         monitor_mode = config['training'].get('monitor_mode', 'max')
         self.best_metric = float('-inf') if monitor_mode == 'max' else float('inf')
         
         # setup DDP
-        if self.local_rank == 0:
-            self.logger.info("Setting up DDP for distributed training")
+        self.logger.info("Setting up DDP for distributed training")
         self._setup_ddp()
-        if self.local_rank == 0:
-            self.logger.info("✅ DDP setup completed")
+        self.logger.info("✅ DDP setup completed")
         
         # loss & metrics
-        if self.local_rank == 0:
-            self.logger.info("Setting up loss function and metrics")
-        self.loss_fn = SegmentationLoss(config['loss'])
+        self.logger.info("Setting up loss function and metrics")
+        # Calculate pos_weight for BCEWithLogitsLoss (object existence)
+        batch = next(iter(self.train_dataloader))
+        mask = batch['mask']
+        num_pos = mask.sum().item()
+        num_neg = mask.numel() - num_pos
+        pos_weight = config['loss'].get('pos_weight', num_neg / (num_pos + 1e-6))
+        self.loss_fn = SegmentationLoss(config['loss'], pos_weight=pos_weight)
         self.metrics = SegmentationMetrics(metric_list=config['evaluation'].get('metrics', None))
-        if self.local_rank == 0:
-            self.logger.info("✅ Loss function and metrics initialized")
+        self.logger.info("✅ Loss function and metrics initialized")
         
         # optimizer & scheduler
-        if self.local_rank == 0:
-            self.logger.info("Setting up optimizer and scheduler")
+        self.logger.info("Setting up optimizer and scheduler")
         base_model = self.model.module if hasattr(self.model, 'module') else self.model
         self.optimizer, self.scheduler = self._setup_optimizer_and_scheduler(base_model)
-        if self.local_rank == 0:
-            self.logger.info("✅ Optimizer and scheduler initialized")
-
-        if self.local_rank == 0:
-            self.logger.debug("Optimizer parameter groups:")
-            for i, group in enumerate(self.optimizer.param_groups):
-                param_count = sum(p.numel() for p in group['params'])
-                self.logger.debug(f"  Group {i}: name={group.get('name', 'default')}, lr={group['lr']}, params={param_count}")
-            # Print all trainable parameters
-            trainable_params = [(n, p.shape) for n, p in self.model.named_parameters() if p.requires_grad]
-            self.logger.debug(f"Trainable parameters: {trainable_params}")
+        self.logger.info("✅ Optimizer and scheduler initialized")
         
         # mixed precision
         self.use_amp = config['training'].get('mixed_precision', True)
         if self.use_amp:
             self.scaler = GradScaler()
-            if self.local_rank == 0:
-                self.logger.info("✅ Mixed precision training enabled")
+            self.logger.info("✅ Mixed precision training enabled")
         else:
             self.scaler = None
-            if self.local_rank == 0:
-                self.logger.info("Mixed precision training disabled")
+            self.logger.info("Mixed precision training disabled")
         
         # checkpoints
         self.checkpoint_dir = Path(config['training'].get('checkpoint_dir', './checkpoints'))
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
         # where to stream out validation predictions
-        preds = config['training'].get('predictions_dir')
-        self.predictions_dir = Path(preds) if preds else None
-        if self.predictions_dir and self.local_rank == 0:
+        preds_dir = config['training'].get('predictions_dir')
+        self.predictions_dir = Path(preds_dir)
+        if self.global_rank == 0:
             self.predictions_dir.mkdir(parents=True, exist_ok=True)
     
     def _setup_ddp(self):
@@ -144,11 +134,9 @@ class Trainer:
                 broadcast_buffers=ddp_conf.get('broadcast_buffers', True),
                 bucket_cap_mb=ddp_conf.get('bucket_cap_mb', 25)
             )
-            if self.local_rank == 0:
-                self.logger.info(f"DDP enabled on {self.world_size} GPUs")
+            self.logger.info(f"DDP enabled on {self.world_size} GPUs")
         else:
-            if self.local_rank == 0:
-                self.logger.info("Single-GPU training")
+            self.logger.info("Single-GPU training")
     
     def _setup_optimizer_and_scheduler(self, model):
         """Setup optimizer with component-specific LRs and scheduler."""
@@ -267,8 +255,13 @@ class Trainer:
                 for k, v in bm.items():
                     epoch_m[f'train_{k}_score'] += v
             
-            if self.local_rank == 0 and idx % self.config['training'].get('log_every_n_steps', 50) == 0:
-                self.logger.info(f"E{self.current_epoch} B{idx}/{n} Loss {total:.4f} Time {time.time()-bstart:.2f}s")
+            if self.global_rank == 0 and idx % self.config['training'].get('log_every_n_steps', 50) == 0:
+                loss_components = []
+                for k, v in losses.items():
+                    if k != 'total':
+                        loss_components.append(f"{k}: {v.item():.4f}")
+                loss_str = ", ".join(loss_components)
+                self.logger.info(f"E{self.current_epoch} B{idx}/{n} Loss {total:.4f} ({loss_str})")            
             
             self.global_step += 1
         
@@ -276,8 +269,7 @@ class Trainer:
         for k in epoch_m:
             epoch_m[k] /= n
         self.scheduler.step()
-        if self.local_rank == 0:
-            self.logger.info(f"Train epoch {self.current_epoch} done in {time.time()-start:.2f}s")
+        self.logger.info(f"Train epoch {self.current_epoch} done in {time.time()-start:.2f}s")
         return dict(epoch_m)
     
     def validate_epoch(self) -> Dict[str, float]:
@@ -312,32 +304,34 @@ class Trainer:
                 for k, v in bm.items():
                     epoch_m[f'val_{k}_score'] += v
 
-                if self.local_rank == 0 and idx % log_every == 0:
-                    self.logger.info(f"E{self.current_epoch} B{idx}/{n} ValLoss {total:.4f} Time {time.time()-bstart:.2f}s")
+                if idx % log_every == 0:
+                    loss_components = []
+                    for k, v in losses.items():
+                        if k != 'total':
+                            loss_components.append(f"{k}: {v.item():.4f}")
+                    loss_str = ", ".join(loss_components)
+                    self.logger.info(f"E{self.current_epoch} B{idx}/{n} ValLoss {total:.4f} ({loss_str})")
 
         for k in epoch_m:
             epoch_m[k] /= n
-        if self.local_rank == 0:
-            self.logger.info(f"Val epoch {self.current_epoch} done in {time.time()-start:.2f}s")
+        self.logger.info(f"Val epoch {self.current_epoch} done in {time.time()-start:.2f}s")
         return dict(epoch_m)
     
-    def save_predictions(self):
+    def save_predictions(self, epoch: int):
         """
         Save subjects' full image, GT mask, and prediction as volumes for viewer compatibility.
         Optimized: single pass for metadata and predictions, early filtering, batch filtering.
         """
+        if self.global_rank != 0:
+            return
+        
         if not self.predictions_dir:
-            if self.local_rank == 0:
-                self.logger.warning("No predictions_dir configured, skipping prediction saving")
+            self.logger.warning("No predictions_dir configured, skipping prediction saving")
             return
 
-        # Clear out predictions if exist
-        if self.local_rank == 0:
-            if self.predictions_dir.exists():
-                self.logger.info(f"Clearing existing predictions in {self.predictions_dir}")
-                shutil.rmtree(self.predictions_dir, ignore_errors=True)
-            self.predictions_dir.mkdir(parents=True, exist_ok=True)
-            self.logger.info(f"Saving predictions to {self.predictions_dir}")
+        out_dir = self.predictions_dir / f"epoch_{epoch}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.logger.info(f"Saving predictions to {out_dir}")
 
         num_subjects = self.config['dataset'].get('validation_subject_viewer', 10)
         self.logger.info(f"Streaming out {num_subjects} random predictions to disk for viewing…")
@@ -365,20 +359,19 @@ class Trainer:
         else:
             selected_subjects = set(all_subjects)
         
-        if self.local_rank == 0:
-            self.logger.info(f"Saving predictions for subjects: {selected_subjects}")
+        self.logger.info(f"Saving predictions for subjects: {selected_subjects}")
 
         # 3. Precompute number of slices for each subject
         subject_num_slices = {subj: max(zs) + 1 for subj, zs in subject_slices.items()}
 
         # 4. Copy original image to subject dir
         for subj in selected_subjects:
-            subj_dir = self.predictions_dir / subj
-            subj_dir.mkdir(parents=True, exist_ok=True)
+            subj_dir = out_dir / subj
             orig_img_path = subject_image_paths.get(subj)
+            subj_dir.mkdir(parents=True, exist_ok=True)
             if orig_img_path is not None and os.path.exists(orig_img_path):
-                self.logger.info(f"Subject {subj}: image path in metadata: {orig_img_path}")
                 shutil.copy(orig_img_path, str(subj_dir / "image.nii.gz"))
+                self.logger.info(f"Copied original image for subject {subj} to {subj_dir / 'image.nii.gz'}")
             else:
                 self.logger.warning(f"Original image not found for subject {subj}, skipping copy.")
 
@@ -397,9 +390,8 @@ class Trainer:
                     out = self.model(batch)
                 preds = out.get('pred_gmasks', out.get('predictions', {}).get('pred_gmasks'))
                 if preds is None:
-                    if self.local_rank == 0:
-                        self.logger.warning("No predictions in batch; using zeros")
-                        raise ValueError("No predictions found in model output")
+                    self.logger.warning("No predictions in batch; using zeros")
+                    raise ValueError("No predictions found in model output")
                 else:
                     preds = torch.sigmoid(preds)  # Convert logits to probabilities
 
@@ -415,8 +407,7 @@ class Trainer:
                     pred_np = preds[i].detach().cpu().numpy()
                     pred_np = np.squeeze(pred_np)  # Remove all singleton dimensions
 
-                    if self.local_rank == 0:
-                        self.logger.info(f"{subj} {bone} raw preds: min={preds[i].min()}, max={preds[i].max()}, mean={preds[i].mean()}, nonzero={(preds[i]>0).sum()}")
+                    self.logger.debug(f"{subj} {bone} raw preds: min={preds[i].min()}, max={preds[i].max()}, mean={preds[i].mean()}, nonzero={(preds[i]>0).sum()}")
 
                     # Threshold to binary mask
                     pred_np = (pred_np > 0.5).astype(np.uint8)
@@ -445,9 +436,7 @@ class Trainer:
         # 6. Resample and save predictions for each mask
         for (subj, bone), pred_vol in subject_pred_masks.items():
             if subj in selected_subjects:
-                if self.local_rank == 0:
-                    self.logger.info(f"Saving predictions for subject {subj}, bone {bone} with shape {pred_vol.shape}")
-                subj_dir = self.predictions_dir / subj
+                subj_dir = out_dir / subj
                 # Copy original GT mask
                 orig_mask_path = subject_mask_paths.get(subj, {}).get(bone)
                 if orig_mask_path is not None and os.path.exists(orig_mask_path):
@@ -468,13 +457,17 @@ class Trainer:
                     order=0
                 )
                 # Save prediction mask
+                self.logger.info(f"Prediction mask for subject {subj}, bone {bone}, nonzero={(pred_resampled > 0).sum()}")
+                self.logger.info(f"GT Mask for subject {subj}, bone {bone}, nonzero={(orig_mask_nii.get_fdata() > 0).sum()}")
+                
                 nib.save(nib.Nifti1Image(pred_resampled, orig_affine), str(subj_dir / f"{bone}_pred_mask.nii.gz"))
     
     def _log_epoch_metrics(self, metrics: Dict[str, float]):
-        self.logger.info(f"Logging epoch {self.current_epoch} metrics {self.config['evaluation'].get('metrics', 'Not Found')} to MLflow")
+        # Format metrics for logging
+        metrics_str = "\n".join(f"{k}: {v:.4f}" for k, v in metrics.items())
         try:
             mlflow.log_metrics(metrics, step=self.current_epoch)
-            self.logger.info(f"✅ MLflow log successful")
+            self.logger.debug(f"🌊 MLflow log successful\n{metrics_str}")
         except Exception as e:
             self.logger.warning(f"MLflow log failed: {e}")
     
@@ -512,12 +505,12 @@ class Trainer:
 
 
     def train(self, num_epochs: int):
-        if self.local_rank == 0:
-            self.logger.info(f"Starting training for {num_epochs} epochs")
+        self.logger.info(f"Starting training for {num_epochs} epochs")
         
         try:
             for epoch in range(num_epochs):
                 self.current_epoch = epoch
+                self.logger.info(f"{'='*20} Start Epoch {epoch}/{num_epochs-1} {'='*20} ")
                 # set DDP seed
                 if hasattr(self.train_dataloader, 'sampler') and hasattr(self.train_dataloader.sampler, 'set_epoch'):
                     self.train_dataloader.sampler.set_epoch(epoch)
@@ -527,38 +520,30 @@ class Trainer:
 
                 all_m   = {**train_m, **val_m}
                 
-                if self.local_rank == 0:
+                if self.global_rank == 0:
                     self._log_epoch_metrics(all_m)
 
-                if self.local_rank == 0:
+                if self.global_rank == 0:
                     save_int = self.config['training'].get('save_every_n_epochs', 1)
                     mon     = self.config['training'].get('monitor_metric', 'val_dice_score')
                     mode    = self.config['training'].get('monitor_mode', 'max')
                     cur     = val_m.get(mon, float('-inf') if mode=='max' else float('inf'))
                     improved = (cur > self.best_metric) if mode=='max' else (cur < self.best_metric)
 
-                    # Always save if best
                     if improved:
-                        self.logger.info(f"🥇 New best {mon}: {cur:.4f} (prev: {self.best_metric:.4f}), saving checkpoint and predictions.")
+                        self.logger.info(f"🥇 New best {mon}: {cur:.4f} (prev: {self.best_metric:.4f})")
                         self.best_metric = cur
+                        self.best_epoch = epoch
                         self.save_checkpoint(epoch, all_m)
-                        self.save_predictions()
-                        self.logger.info(f"Checkpoint and predictions saved for new best model.")
-
-                    # Also save every N epochs (if not already saved as best)
-                    elif (epoch + 1) % save_int == 0:
-                        self.logger.info(f"⏱️ Periodic checkpoint at epoch {epoch+1} (every {save_int} epochs).")
-                        self.save_checkpoint(epoch, all_m)
-                        self.save_predictions()
-                        self.logger.info(f"Periodic checkpoint and predictions saved.")
-
-                    else:
-                        self.logger.info(f"✖️ No Checkpoint saved. Current {mon}: {cur:.4f}, best: {self.best_metric:.4f}.")
-                
+                        self.save_predictions(epoch)
+                        self.logger.info(f"💾 Checkpoint and predictions saved for new best model.")
+            
                 if self.world_size > 1:
                     dist.barrier()
         
+
+            self.logger.info(f"🏁 Training completed. Best {self.config['training'].get('monitor_metric', 'val_dice_score')}: {self.best_metric:.4f} at epoch {self.best_epoch} 🏁")
+
         except Exception as e:
-            if self.local_rank == 0:
-                self.logger.error(f"Training failed at epoch {self.current_epoch}: {e}")
+            self.logger.error(f"Training failed at epoch {self.current_epoch}: {e}")
             raise

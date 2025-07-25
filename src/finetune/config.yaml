@@ -5,10 +5,10 @@ logging:
 
 training:
   # Core training parameters
-  max_epochs: 10
-  batch_size: 16
+  max_epochs: 30
+  batch_size: 24
   accumulate_grad_batches: 4
-  log_every_n_steps: 100
+  log_every_n_steps: 1000
   
   # Distributed training
   distributed: true
@@ -16,7 +16,7 @@ training:
   use_amp: true
 
   # Checkpointing
-  save_every_n_epochs: 1000 # will save new bests no matter what
+  save_every_n_epochs: 5 # will save new bests no matter what
   monitor_metric: "val_dice_score"
   monitor_mode: "max"
   
@@ -72,9 +72,9 @@ dataset:
   val_split: 0.2
   test_split: 0.0
   seed: 123
-  train_slice_sample_percent: 0.01 # Increase this for actual run
-  val_slice_sample_percent: 0.01 # Increase this for actual run
-  validation_subject_viewer: 1
+  train_slice_sample_percent: 0.5 # Increase this for actual run
+  val_slice_sample_percent: 0.5 # Increase this for actual run
+  validation_subject_viewer: 5
   
   augmentation:
     rotation_range: 10
@@ -105,23 +105,24 @@ loss:
   segmentation_loss:
     metrics: ["dice", "focal"] # Specify which loss terms to use for this run
     weights:
-      dice: 0.9
-      focal: 0.1
+      dice: 0.3
+      focal: 0.7
       tversky: 0.0
     dice:
       smooth: 1.0
     focal:
-      alpha: 0.35
-      gamma: 2.0
+      alpha: 0.5
+      gamma: 3.0
     tversky:
       alpha: 0.4
       beta: 0.6
   object_existence_weight: 0.1
   bone_classification_weight: 0.05
   bone_classification_loss_smoothing: 0.0
+  pos_weight: 1.0
 
 evaluation:
-  metrics: ["dice", "iou"] # ["dice","iou", "sensitivity", "specificity", "hausdorff_distance"]
+  metrics: ["dice", "iou", "sensitivity", "specificity"] # ["dice","iou", "sensitivity", "specificity", "hausdorff_distance"]
 
 data_loading:
   num_workers: 16

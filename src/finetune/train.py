@@ -142,11 +142,11 @@ def main():
 
     # Setup Logger
     logger = logging.getLogger()
-    if local_rank == 0:
+    if global_rank == 0:
         log_level = config.get('logging', {}).get('level', 'INFO').upper()
         logger.setLevel(getattr(logging, log_level, logging.INFO))
     else:
-        logger.setLevel(logging.WARNING)
+        logger.setLevel(logging.CRITICAL)
 
     # logger format
     formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
@@ -178,7 +178,7 @@ def main():
         output_dir = Path(args.output_dir)
         model_dir = output_dir / "model"
         evaluation_dir = output_dir / "evaluation"
-        predictions_dir = model_dir / "best_preds"
+        predictions_dir = output_dir / "preds"
         
         # Create directories if they don't exist (only on main process)
         if local_rank == 0:
@@ -236,13 +236,10 @@ def main():
         )      
         
         trainer.train(config['training']['max_epochs'])
-        
-        if local_rank == 0:
-            logger.info("Job completed successfully!")
             
     except Exception as e:
         if local_rank == 0:
-            logger.error(f"Training failed: {e}", exc_info=True)
+            logger.error(f"Job failed: {e}", exc_info=True)
         raise
     finally:
         # Cleanup Hydra (like the base model does)

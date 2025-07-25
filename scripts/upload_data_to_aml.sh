@@ -14,12 +14,13 @@ STORAGE_ACCOUNT=$(az ml datastore show --name $AZUREML_DATASTORE --resource-grou
 CONTAINER_NAME=$(az ml datastore show --name $AZUREML_DATASTORE --resource-group $RESOURCE_GROUP --workspace-name $WORKSPACE_NAME --subscription $SUBSCRIPTION_ID --query "container_name" -o tsv)
 
 # Use azcopy to upload the file
+exp_date=$(date -u -d "+10 days" +%Y-%m-%dT%H:%MZ)
 sas=$(az storage blob generate-sas \
   --account-name $STORAGE_ACCOUNT \
   --container-name $CONTAINER_NAME \
   --name $BLOB_NAME \
   --permissions cw \
-  --expiry 2025-08-01 \
+  --expiry $exp_date \
   -o tsv)
 
 azcopy copy \
