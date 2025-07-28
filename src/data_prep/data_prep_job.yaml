@@ -12,7 +12,7 @@ command: >
 inputs:
   raw_zip:
     type: uri_file
-    path: azureml:totalsegmentator_v201_raw_url:1
+    path: azureml:totalsegmentator_v201_raw:1
 
 outputs:
   ksh:
