@@ -2,6 +2,8 @@
 source .env
 set -e
 
+az configure --defaults group=$RESOURCE_GROUP workspace=$WORKSPACE_NAME
+
 JOB_NAME="${1:-}"
 EPOCH="${2:-}"
 

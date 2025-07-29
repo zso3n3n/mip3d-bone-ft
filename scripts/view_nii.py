@@ -46,8 +46,8 @@ class NIfTIViewer:
             raise FileNotFoundError("No ground‑truth mask files found ( *_mask.nii.gz )")
         for p in self.mask_paths:
             name = p.stem.replace("_mask", "").replace(".nii", "")
-            print(f"Loading GT mask: {name}")
             data = nib.load(p).get_fdata()
+            print(f"Loading GT mask: {name} | shape: {data.shape} | non-zero: {data.sum()}")
             if data.shape != self.shape:
                 print(f"⚠️  GT mask {name} shape {data.shape} != image {self.shape}")
             self.masks[name] = data
@@ -59,8 +59,8 @@ class NIfTIViewer:
         self.pred_mask_paths = sorted(self.subject_dir.glob("*_pred_mask.nii.gz"))
         for p in self.pred_mask_paths:
             name = p.stem.replace("_pred_mask", "").replace(".nii", "")
-            print(f"Loading predicted mask: {name}")
             data = nib.load(p).get_fdata()
+            print(f"Loading predicted mask: {name} | shape: {self.shape} | non-zero: {data.sum()}")
             if data.shape != self.shape:
                 print(f"⚠️  Predicted mask {name} shape {data.shape} != image {self.shape}")
             self.pred_masks[name] = data
@@ -94,9 +94,9 @@ class NIfTIViewer:
         self.ax_sagittal  = plt.subplot(2, 4, 2)
         self.ax_coronal   = plt.subplot(2, 4, 3)
 
-        # Radio – GT mask selection ---------------------------------------
+        # Radio – Bone Area selection ---------------------------------------
         ax_radio_gt = plt.subplot(2, 4, 4)
-        ax_radio_gt.set_title("GT Mask", fontsize=14)
+        ax_radio_gt.set_title("Bone Area", fontsize=14)
         self.radio_gt = RadioButtons(ax_radio_gt, self.mask_names, active=0)
         self.radio_gt.on_clicked(self._on_select_mask)
         for lbl in self.radio_gt.labels:
@@ -116,7 +116,7 @@ class NIfTIViewer:
         # Radio – display mode (GT Only, Pred Only, Both) ---------------
         ax_radio_mode = plt.subplot(2, 4, 8)
         ax_radio_mode.set_title("Display Mode", fontsize=14)
-        self.radio_mode = RadioButtons(ax_radio_mode, ["GT Only", "Pred Only", "Both"], active=0)
+        self.radio_mode = RadioButtons(ax_radio_mode, ["GT Only", "Pred Only", "Both", "Soft Pred"], active=0)
         self.radio_mode.on_clicked(self._on_select_mode)
         for lbl in self.radio_mode.labels:
             lbl.set_fontsize(12)
@@ -171,9 +171,9 @@ class NIfTIViewer:
         # Overlay – predicted -------------------------------------------
         if self.selected_mask in self.pred_masks and self.display_mode in ("Pred Only", "Both"):
             pmask = self.pred_masks[self.selected_mask]
-            self._overlay_mask(pmask, self.ax_axial,    2, self.current_axial,    cmap='autumn', alpha=0.4)
-            self._overlay_mask(pmask, self.ax_sagittal, 0, self.current_sagittal, cmap='autumn', alpha=0.4)
-            self._overlay_mask(pmask, self.ax_coronal,  1, self.current_coronal,  cmap='autumn', alpha=0.4)
+            self._overlay_mask(pmask, self.ax_axial,    2, self.current_axial,    cmap='autumn', alpha=0.8)
+            self._overlay_mask(pmask, self.ax_sagittal, 0, self.current_sagittal, cmap='autumn', alpha=0.8)
+            self._overlay_mask(pmask, self.ax_coronal,  1, self.current_coronal,  cmap='autumn', alpha=0.8)
 
         # Titles & cross‑hairs -------------------------------------------
         mask_tag = f" GT:{self.selected_mask}" if self.selected_mask != "None" else ""

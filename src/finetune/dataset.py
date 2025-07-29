@@ -91,6 +91,7 @@ class TotalSegKSHDataset(Dataset):
         test_split: float = 0.0,
         train_slice_sample_percent: float = 0.5,
         val_slice_sample_percent: float = 0.5,
+        subject_sample_percent: float = 0.5,
         seed: int = 42,
     ):
         self.data_path = data_path
@@ -103,6 +104,7 @@ class TotalSegKSHDataset(Dataset):
         self.text_prompts = text_prompts or {}
         self.train_slice_sample_percent = train_slice_sample_percent
         self.val_slice_sample_percent = val_slice_sample_percent
+        self.subject_sample_percent = subject_sample_percent
 
         # reproducible sampling
         random.seed(seed)
@@ -110,6 +112,16 @@ class TotalSegKSHDataset(Dataset):
 
         # Load, split, augment
         self.samples = self._load_samples()
+
+        # Subsample subjects if specified
+        if 0.0 < self.subject_sample_percent < 1.0:
+            all_subjects = sorted(set(s['subject_id'] for s in self.samples))  # sorted for determinism
+            n_sub = min(max(1, int(len(all_subjects) * self.subject_sample_percent)), len(all_subjects))
+            chosen_subjects = set(random.sample(all_subjects, n_sub))
+            self.samples = [s for s in self.samples if s['subject_id'] in chosen_subjects]
+            logging.info(f"Subject-level subsampling (pre-split): using {n_sub}/{len(all_subjects)} subjects ({self.subject_sample_percent*100:.1f}%)")
+
+        # Split data into train/val/test
         self._split_data(train_split, val_split, test_split)
         self._setup_augmentations()
 
