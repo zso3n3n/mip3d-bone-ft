@@ -92,7 +92,7 @@ class Trainer:
         num_neg = mask.numel() - num_pos
         pos_weight = config['loss'].get('pos_weight', num_neg / (num_pos + 1e-6))
         self.loss_fn = SegmentationLoss(config['loss'], pos_weight=pos_weight)
-        self.metrics = SegmentationMetrics(metric_list=config['evaluation'].get('metrics', None))
+        self.metrics = SegmentationMetrics(metric_list=config['evaluation'].get('metrics', None), threshold=config['inference'].get('mask_threshold', 0.5))
         self.logger.info("✅ Loss function and metrics initialized")
         
         # optimizer & scheduler
@@ -104,7 +104,12 @@ class Trainer:
         # mixed precision
         self.use_amp = config['training'].get('mixed_precision', True)
         if self.use_amp:
-            self.scaler = GradScaler()
+            self.scaler = GradScaler(
+                init_scale=2.**16,         # Start with higher scale for stability
+                growth_factor=2.0,         # How quickly to increase scale
+                backoff_factor=0.5,        # How quickly to decrease scale
+                growth_interval=1000       # How often to update scale
+            )
             self.logger.info("✅ Mixed precision training enabled")
         else:
             self.scaler = None
@@ -188,11 +193,42 @@ class Trainer:
             betas=cfg['optimizer']['betas'],
             eps=cfg['optimizer']['eps']
         )
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+
+        # Scheduler setup
+        warmup_epochs = cfg['scheduler'].get('warmup_epochs', 0)
+        schedulers = []
+        milestones = []
+
+        if warmup_epochs > 0:
+            warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
+                opt,
+                start_factor=cfg['scheduler'].get('warmup_start_factor', 0.1),
+                end_factor=1.0,
+                total_iters=warmup_epochs
+            )
+            schedulers.append(warmup_scheduler)
+            milestones.append(warmup_epochs)
+
+        # Adjust T_max for cosine scheduler when using warmup
+        max_epochs = cfg.get('max_epochs', cfg['scheduler'].get('T_max', 50))
+        cosine_t_max = max_epochs - warmup_epochs if warmup_epochs > 0 else max_epochs
+        
+        cosine_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             opt,
-            T_max=cfg['scheduler'].get('T_max', cfg['max_epochs']),
+            T_max=cosine_t_max,
             eta_min=float(cfg['scheduler']['eta_min'])
         )
+        schedulers.append(cosine_scheduler)
+
+        if warmup_epochs > 0:
+            sched = torch.optim.lr_scheduler.SequentialLR(
+                opt,
+                schedulers=schedulers,
+                milestones=milestones
+            )
+        else:
+            sched = cosine_scheduler
+        
         return opt, sched
     
     def train_epoch(self) -> Dict[str, float]:
@@ -246,8 +282,6 @@ class Trainer:
                 if preds is None:
                     self.logger.warning("No predictions in train output; using zeros")
                     preds = torch.zeros_like(batch['mask'])
-                else:
-                    preds = torch.sigmoid(preds)  # Convert logits to probabilities
 
                 bm = self.metrics.compute_batch_metrics(preds, batch['mask'])
                 for k, v in losses.items():
@@ -261,6 +295,7 @@ class Trainer:
                     if k != 'total':
                         loss_components.append(f"{k}: {v.item():.4f}")
                 loss_str = ", ".join(loss_components)
+                self._log_step_metrics(self.global_step, losses, bm)
                 self.logger.info(f"E{self.current_epoch} B{idx}/{n} Loss {total:.4f} ({loss_str})")            
             
             self.global_step += 1
@@ -270,6 +305,8 @@ class Trainer:
             epoch_m[k] /= n
         self.scheduler.step()
         self.logger.info(f"Train epoch {self.current_epoch} done in {time.time()-start:.2f}s")
+        self.logger.info(f"Train epoch {self.current_epoch} metrics: {dict(epoch_m)}")
+    
         return dict(epoch_m)
     
     def validate_epoch(self) -> Dict[str, float]:
@@ -295,8 +332,6 @@ class Trainer:
                 if preds is None:
                     self.logger.warning("No predictions in val output; using zeros")
                     preds = torch.zeros_like(batch['mask'])
-                else:
-                    preds = torch.sigmoid(preds)  # Convert logits to probabilities
 
                 bm = self.metrics.compute_batch_metrics(preds, batch['mask'])
                 for k, v in losses.items():
@@ -310,11 +345,13 @@ class Trainer:
                         if k != 'total':
                             loss_components.append(f"{k}: {v.item():.4f}")
                     loss_str = ", ".join(loss_components)
+                    self._log_val_step_metrics(self.global_step, losses, bm)
                     self.logger.info(f"E{self.current_epoch} B{idx}/{n} ValLoss {total:.4f} ({loss_str})")
 
         for k in epoch_m:
             epoch_m[k] /= n
         self.logger.info(f"Val epoch {self.current_epoch} done in {time.time()-start:.2f}s")
+        self.logger.info(f"Val epoch {self.current_epoch} metrics: {dict(epoch_m)}")
         return dict(epoch_m)
     
     def save_predictions(self, epoch: int):
@@ -332,10 +369,13 @@ class Trainer:
         out_dir = self.predictions_dir / f"epoch_{epoch}"
         out_dir.mkdir(parents=True, exist_ok=True)
         self.logger.info(f"Saving predictions to {out_dir}")
+        
 
         num_subjects = self.config['dataset'].get('validation_subject_viewer', 10)
         self.logger.info(f"Streaming out {num_subjects} random predictions to disk for viewing…")
         self.model.eval()
+
+        mask_threshold = self.config['inference'].get('mask_threshold', 0.5)
 
         # 1. First pass: collect all subject IDs and slice indices
         subject_slices = defaultdict(set)
@@ -410,7 +450,7 @@ class Trainer:
                     self.logger.debug(f"{subj} {bone} raw preds: min={preds[i].min()}, max={preds[i].max()}, mean={preds[i].mean()}, nonzero={(preds[i]>0).sum()}")
 
                     # Threshold to binary mask
-                    pred_np = (pred_np > 0.5).astype(np.uint8)
+                    pred_np = (pred_np > mask_threshold).astype(np.uint8)
 
                     # Initialize accumulator before shape check/assignment
                     if (subj, bone) not in subject_pred_masks:
@@ -463,13 +503,50 @@ class Trainer:
                 nib.save(nib.Nifti1Image(pred_resampled, orig_affine), str(subj_dir / f"{bone}_pred_mask.nii.gz"))
     
     def _log_epoch_metrics(self, metrics: Dict[str, float]):
-        # Format metrics for logging
-        metrics_str = "\n".join(f"{k}: {v:.4f}" for k, v in metrics.items())
+        """Log metrics with retry and batching."""
         try:
-            mlflow.log_metrics(metrics, step=self.current_epoch)
-            self.logger.debug(f"🌊 MLflow log successful\n{metrics_str}")
+            # Log in smaller batches to avoid timeouts
+            batch_size = 10
+            metric_items = list(metrics.items())
+            for i in range(0, len(metric_items), batch_size):
+                batch = dict(metric_items[i:i+batch_size])
+                mlflow.log_metrics(batch, step=self.current_epoch)
+            self.logger.debug(f"✅ MLflow epoch metrics logged successfully")
         except Exception as e:
-            self.logger.warning(f"MLflow log failed: {e}")
+            self.logger.error(f"❌ MLflow logging failed, saving locally: {e}")
+            # Save to local file as backup
+            metrics_file = self.checkpoint_dir / f"metrics_epoch_{self.current_epoch}.json"
+            import json
+            with open(metrics_file, 'w') as f:
+                json.dump(metrics, f)
+
+    def _log_step_metrics(self, step: int, losses: dict, scores: dict):
+        """Log lightweight metrics to MLflow every n steps."""
+        metrics = {
+            'step_total_loss': losses.get('total', 0.0)
+        }
+        # Directly get dice score if it exists
+        if 'dice_score' in scores:
+            metrics['step_dice_score'] = scores['dice_score']
+        
+        try:
+            mlflow.log_metrics(metrics, step=step)
+        except Exception as e:
+            self.logger.warning(f"MLflow step log failed: {e}")
+
+    def _log_val_step_metrics(self, step: int, losses: dict, scores: dict):
+        """Log lightweight validation metrics to MLflow every n steps."""
+        metrics = {
+            'val_step_total_loss': losses.get('total', 0.0)
+        }
+        # Directly get dice score if it exists
+        if 'dice_score' in scores:
+            metrics['val_step_dice_score'] = scores['dice_score']
+        
+        try:
+            mlflow.log_metrics(metrics, step=step)
+        except Exception as e:
+            self.logger.warning(f"MLflow val step log failed: {e}")
     
     def save_checkpoint(self, epoch: int, metrics: Dict[str, float]):
         
@@ -519,24 +596,23 @@ class Trainer:
                 val_m   = self.validate_epoch()
 
                 all_m   = {**train_m, **val_m}
-                
+                                 
                 if self.global_rank == 0:
-                    self._log_epoch_metrics(all_m)
-
-                if self.global_rank == 0:
-                    save_int = self.config['training'].get('save_every_n_epochs', 1)
                     mon     = self.config['training'].get('monitor_metric', 'val_dice_score')
                     mode    = self.config['training'].get('monitor_mode', 'max')
                     cur     = val_m.get(mon, float('-inf') if mode=='max' else float('inf'))
                     improved = (cur > self.best_metric) if mode=='max' else (cur < self.best_metric)
+                    self._log_epoch_metrics(all_m)
 
-                    if improved:
+                    if (improved and self.current_epoch % self.config['training'].get('checkpoint_n_epochs',5) == 0) or (self.current_epoch == num_epochs - 1):
                         self.logger.info(f"🥇 New best {mon}: {cur:.4f} (prev: {self.best_metric:.4f})")
                         self.best_metric = cur
                         self.best_epoch = epoch
                         self.save_checkpoint(epoch, all_m)
                         self.save_predictions(epoch)
                         self.logger.info(f"💾 Checkpoint and predictions saved for new best model.")
+                    elif not improved and self.current_epoch % self.config['training'].get('checkpoint_n_epochs',5) == 0:
+                        self.logger.info(f"⏳ No improvement in {mon}: {cur:.4f} (best: {self.best_metric:.4f})")
             
                 if self.world_size > 1:
                     dist.barrier()

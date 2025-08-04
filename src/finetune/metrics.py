@@ -12,9 +12,10 @@ from scipy.spatial.distance import directed_hausdorff
 class SegmentationMetrics:
     """Segmentation metrics for evaluation."""
     
-    def __init__(self, smooth: float = 1e-7, metric_list: List[str] = None):
+    def __init__(self, smooth: float = 1e-7, metric_list: List[str] = None, threshold: float = .5 ):
         self.smooth = smooth
         self.metric_list = metric_list
+        self.threshold = threshold
     
     def dice_coefficient(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Calculate Dice coefficient."""
@@ -29,8 +30,8 @@ class SegmentationMetrics:
             if pred.dim() == 4 and pred.size(0) == 1:
                 pred = pred.squeeze(0)
         
-        pred = torch.sigmoid(pred) > 0.5
-        target = target > 0.5
+        pred = torch.sigmoid(pred) > self.threshold
+        target = target > self.threshold
         
         intersection = (pred & target).float().sum()
         union = pred.float().sum() + target.float().sum()
@@ -51,8 +52,8 @@ class SegmentationMetrics:
             if pred.dim() == 4 and pred.size(0) == 1:
                 pred = pred.squeeze(0)
         
-        pred = torch.sigmoid(pred) > 0.5
-        target = target > 0.5
+        pred = torch.sigmoid(pred) > self.threshold
+        target = target > self.threshold
         
         intersection = (pred & target).float().sum()
         union = (pred | target).float().sum()
@@ -73,8 +74,8 @@ class SegmentationMetrics:
             if pred.dim() == 4 and pred.size(0) == 1:
                 pred = pred.squeeze(0)
         
-        pred = torch.sigmoid(pred) > 0.5
-        target = target > 0.5
+        pred = torch.sigmoid(pred) > self.threshold
+        target = target > self.threshold
         
         tp = (pred & target).float().sum()
         fn = (target & ~pred).float().sum()
@@ -95,8 +96,8 @@ class SegmentationMetrics:
             if pred.dim() == 4 and pred.size(0) == 1:
                 pred = pred.squeeze(0)
         
-        pred = torch.sigmoid(pred) > 0.5
-        target = target > 0.5
+        pred = torch.sigmoid(pred) > self.threshold
+        target = target > self.threshold
         
         tn = (~pred & ~target).float().sum()
         fp = (pred & ~target).float().sum()
@@ -117,8 +118,8 @@ class SegmentationMetrics:
             if pred.dim() == 4 and pred.size(0) == 1:
                 pred = pred.squeeze(0)
         
-        pred_np = (torch.sigmoid(pred) > 0.5).cpu().numpy()
-        target_np = (target > 0.5).cpu().numpy()
+        pred_np = (torch.sigmoid(pred) > self.threshold).cpu().numpy()
+        target_np = (target > self.threshold).cpu().numpy()
         
         # Find contour points
         pred_points = np.argwhere(pred_np)
@@ -161,7 +162,7 @@ class SegmentationMetrics:
             if 'specificity' in self.metric_list:
                 metrics['specificity'] += self.specificity(pred, target).item()
             if 'hausdorff_distance' in self.metric_list:
-                metrics['hausdorff_distance'] += self.hausdorff_distance(pred, target),item()
+                metrics['hausdorff_distance'] += self.hausdorff_distance(pred, target).item()
         
         # Average metrics over batch
         for key in metrics:

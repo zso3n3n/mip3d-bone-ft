@@ -92,6 +92,7 @@ class TotalSegKSHDataset(Dataset):
         train_slice_sample_percent: float = 0.5,
         val_slice_sample_percent: float = 0.5,
         subject_sample_percent: float = 0.5,
+        train_positive_slice_ratio: float = 0.75,
         seed: int = 42,
     ):
         self.data_path = data_path
@@ -103,6 +104,7 @@ class TotalSegKSHDataset(Dataset):
         self.bone_classes = bone_classes or {}
         self.text_prompts = text_prompts or {}
         self.train_slice_sample_percent = train_slice_sample_percent
+        self.train_positive_slice_ratio = train_positive_slice_ratio
         self.val_slice_sample_percent = val_slice_sample_percent
         self.subject_sample_percent = subject_sample_percent
 
@@ -137,11 +139,19 @@ class TotalSegKSHDataset(Dataset):
             nii_img = self.mmap_cache[img_path]
             depth = nii_img.shape[2]
 
-            # all candidate slice indices
             all_slices = list(range(0, depth, self.slice_thickness))
 
-            # sample a fraction only for training split
-            if 0.0 < self.train_slice_sample_percent < 1.0 and self.split == 'train':
+            # === keep a guaranteed fraction of positive slices when building slice_map
+            if self.split == 'train' and 0.0 < self.train_positive_slice_ratio < 1.0:
+                mask_data = np.array(nib.load(sample['mask_path']).dataobj)
+                pos_slices = [z for z in all_slices if np.any(mask_data[:, :, z])]
+                neg_slices = list(set(all_slices) - set(pos_slices))
+                k_pos = max(1, int(len(pos_slices) * self.train_positive_slice_ratio))
+                k_neg = max(1, int(len(neg_slices) * self.train_slice_sample_percent))
+                chosen = random.sample(pos_slices, min(k_pos, len(pos_slices))) + \
+                         random.sample(neg_slices, min(k_neg, len(neg_slices)))
+                random.shuffle(chosen)
+            elif 0.0 < self.train_slice_sample_percent < 1.0 and self.split == 'train':
                 k = max(1, int(len(all_slices) * self.train_slice_sample_percent))
                 chosen = random.sample(all_slices, k)
             elif 0.0 < self.val_slice_sample_percent < 1.0 and self.split == 'val':

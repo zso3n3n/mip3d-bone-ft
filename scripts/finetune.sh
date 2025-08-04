@@ -6,6 +6,8 @@
 source .env
 set -e
 
+az configure --defaults group=$RESOURCE_GROUP workspace=$WORKSPACE_NAME
+
 echo "Configuration:"
 echo "  - Subscription: ${SUBSCRIPTION_ID}"
 echo "  - Resource Group: ${RESOURCE_GROUP}"

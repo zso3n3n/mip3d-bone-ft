@@ -1,70 +1,42 @@
-# MedImageParse3D Bone Segmentation Fine-tuning Configuration
-
 logging:
   level: INFO
 
 training:
-  # Core training parameters
-  max_epochs: 1
+  max_epochs: 4
   batch_size: 24
-  accumulate_grad_batches: 4
-  log_every_n_steps: 100
-  
-  # Distributed training
+  accumulate_grad_batches: 2
+  log_every_n_steps: 50
+  checkpoint_n_epochs: 2
   distributed: true
-  world_size: 8  # 2 nodes × 4 GPUs each
+  world_size: 16
   use_amp: true
-
-  # Checkpointing
-  save_every_n_epochs: 5 # will save new bests no matter what
   monitor_metric: "val_dice_score"
   monitor_mode: "max"
-  
-  # DDP settings
   ddp:
     find_unused_parameters: false
     static_graph: true
     gradient_as_bucket_view: true
     broadcast_buffers: false
-    bucket_cap_mb: 25
-
-  # Optimizer
+    bucket_cap_mb: 100
   optimizer:
     type: "AdamW"
     weight_decay: 0.01
     betas: [0.9, 0.999]
     eps: !!float 1e-8
     component_lr:
-      backbone: !!float 1e-5
-      pixel_decoder: !!float 5e-5
-      seg_predictor: !!float 1e-5
-      text_encoder: !!float 2.5e-5
-      language_encoder: !!float 1e-6
-      bone_classifier: !!float 1e-3
-      object_existence_head: !!float 1e-3
-      default: !!float 1e-4
-
+      backbone: !!float 7e-4
+      pixel_decoder: !!float 3.5e-4
+      seg_predictor: !!float 7e-5
+      text_encoder: !!float 1.5e-4
+      language_encoder: !!float 7e-6
+      bone_classifier: !!float 7e-3
+      object_existence_head: !!float 7e-3
+      default: !!float 7e-4
   scheduler:
-    type: "cosine"
-    eta_min: 1e-6
-
-model:
-  backbone:
-    type: "d2focal"
-    pretrain_img_size: 224
-    patch_size: 4
-    embed_dim: 192
-    depths: [2, 2, 18, 2]
-    focal_levels: [4, 4, 4, 4]
-    focal_windows: [3, 3, 3, 3]
-    drop_path_rate: 0.3
-    use_postln_in_modulation: false
-  
-  sem_seg_head:
-    type: "maskformer_head"
-  
-  num_bone_classes: 15
-  freeze_components: ["language_encoder"] # [backbone, pixel_decoder, seg_predictor, predictor, text_encoder, language_encoder, bone_classifier, object_existence_head]
+    warmup_epochs: 2
+    warmup_start_factor: 0.01
+    eta_min: 1e-7
+    T_max: 45
 
 dataset:
   image_size: 512
@@ -72,19 +44,17 @@ dataset:
   val_split: 0.2
   test_split: 0.0
   seed: 123
-  train_slice_sample_percent: 0.2
+  train_slice_sample_percent: 0.7
+  train_positive_slice_ratio: 0.9
   val_slice_sample_percent: 1
-  subject_sample_percent: .03 # Increase this for actual run
-  validation_subject_viewer: 1
-  
+  subject_sample_percent: 0.05
+  validation_subject_viewer: 3
   augmentation:
     rotation_range: 10
     scaling_range: [0.9, 1.1]
     intensity_range: [0.9, 1.1]
     elastic_deformation: true
     flip_probability: 0.5
-  
-  # Text prompts for each bone class
   text_prompts:
     femur_left: "femur left"
     femur_right: "femur right"
@@ -102,32 +72,51 @@ dataset:
     hip_right: "hip right"
     sacrum: "sacrum"
 
+inference:
+  mask_threshold: 0.25
+
+model:
+  backbone:
+    type: "d2focal"
+    pretrain_img_size: 224
+    patch_size: 4
+    embed_dim: 192
+    depths: [2, 2, 18, 2]
+    focal_levels: [4, 4, 4, 4]
+    focal_windows: [3, 3, 3, 3]
+    drop_path_rate: 0.2
+    use_postln_in_modulation: false
+  sem_seg_head:
+    type: "maskformer_head"
+  num_bone_classes: 15
+  freeze_components: ["language_encoder"]
+
 loss:
   segmentation_loss:
-    metrics: ["dice", "focal"] # Specify which loss terms to use for this run
+    metrics: ["dice", "tversky"]
     weights:
-      dice: 0.3
-      focal: 0.7
-      tversky: 0.0
+      dice: 0.6
+      focal: 0.0
+      tversky: 0.4
     dice:
       smooth: 1.0
     focal:
       alpha: 0.5
       gamma: 3.0
     tversky:
-      alpha: 0.4
-      beta: 0.6
-  object_existence_weight: 0.1
+      alpha: 0.6
+      beta: 0.3
+  object_existence_weight: 0.5
   bone_classification_weight: 0.05
   bone_classification_loss_smoothing: 0.0
   pos_weight: 1.0
 
 evaluation:
-  metrics: ["dice", "iou", "sensitivity", "specificity"] # ["dice","iou", "sensitivity", "specificity", "hausdorff_distance"]
+  metrics: ["dice", "iou"]
 
 data_loading:
-  num_workers: 4
+  num_workers: 8
   pin_memory: true
   persistent_workers: true
-  prefetch_factor: 8
+  prefetch_factor: 2
   drop_last: true
