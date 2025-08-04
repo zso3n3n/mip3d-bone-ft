@@ -210,7 +210,7 @@ class Trainer:
             milestones.append(warmup_epochs)
 
         # Adjust T_max for cosine scheduler when using warmup
-        max_epochs = cfg.get('max_epochs', cfg['scheduler'].get('T_max', 50))
+        max_epochs = cfg['training'].get('max_epochs', 20)
         cosine_t_max = max_epochs - warmup_epochs if warmup_epochs > 0 else max_epochs
         
         cosine_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -591,7 +591,7 @@ class Trainer:
                 
                 if epoch == self.config['training'].get('warmup_epochs', 0):
                     self.logger.info(f"Warmup epochs completed, switching to full training mode.")
-                    
+
                 # set DDP seed
                 if hasattr(self.train_dataloader, 'sampler') and hasattr(self.train_dataloader.sampler, 'set_epoch'):
                     self.train_dataloader.sampler.set_epoch(epoch)

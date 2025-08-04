@@ -2,7 +2,7 @@ logging:
   level: INFO
 
 training:
-  max_epochs: 4
+  max_epochs: 15
   batch_size: 24
   accumulate_grad_batches: 2
   log_every_n_steps: 50
@@ -36,7 +36,6 @@ training:
     warmup_epochs: 2
     warmup_start_factor: 0.01
     eta_min: 1e-7
-    T_max: 45
 
 dataset:
   image_size: 512
