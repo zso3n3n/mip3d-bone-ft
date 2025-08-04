@@ -588,6 +588,10 @@ class Trainer:
             for epoch in range(num_epochs):
                 self.current_epoch = epoch
                 self.logger.info(f"{'='*20} Start Epoch {epoch}/{num_epochs-1} {'='*20} ")
+                
+                if epoch == self.config['training'].get('warmup_epochs', 0):
+                    self.logger.info(f"Warmup epochs completed, switching to full training mode.")
+                    
                 # set DDP seed
                 if hasattr(self.train_dataloader, 'sampler') and hasattr(self.train_dataloader.sampler, 'set_epoch'):
                     self.train_dataloader.sampler.set_epoch(epoch)
