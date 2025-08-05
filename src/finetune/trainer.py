@@ -25,6 +25,7 @@ import nibabel as nib
 
 from losses import SegmentationLoss
 from metrics import SegmentationMetrics
+from async_prediction_saver import AsyncPredictionSaver
 
 
 class Trainer:
@@ -85,14 +86,14 @@ class Trainer:
         
         # loss & metrics
         self.logger.info("Setting up loss function and metrics")
-        # Calculate pos_weight for BCEWithLogitsLoss (object existence)
+
         batch = next(iter(self.train_dataloader))
         mask = batch['mask']
         num_pos = mask.sum().item()
         num_neg = mask.numel() - num_pos
         pos_weight = config['loss'].get('pos_weight', num_neg / (num_pos + 1e-6))
         self.loss_fn = SegmentationLoss(config['loss'], pos_weight=pos_weight)
-        self.metrics = SegmentationMetrics(metric_list=config['evaluation'].get('metrics', None), threshold=config['inference'].get('mask_threshold', 0.5))
+        self.metrics = SegmentationMetrics(metric_list=config['training'].get('metrics', None), threshold=config['inference'].get('mask_threshold', 0.5))
         self.logger.info("✅ Loss function and metrics initialized")
         
         # optimizer & scheduler
@@ -105,10 +106,10 @@ class Trainer:
         self.use_amp = config['training'].get('mixed_precision', True)
         if self.use_amp:
             self.scaler = GradScaler(
-                init_scale=2.**16,         # Start with higher scale for stability
-                growth_factor=2.0,         # How quickly to increase scale
-                backoff_factor=0.5,        # How quickly to decrease scale
-                growth_interval=1000       # How often to update scale
+                init_scale=2.**14,
+                growth_factor=2.0,        
+                backoff_factor=0.5,        
+                growth_interval=2000 
             )
             self.logger.info("✅ Mixed precision training enabled")
         else:
@@ -124,6 +125,15 @@ class Trainer:
         self.predictions_dir = Path(preds_dir)
         if self.global_rank == 0:
             self.predictions_dir.mkdir(parents=True, exist_ok=True)
+            self.async_saver = AsyncPredictionSaver(
+                self.predictions_dir, 
+                self.config, 
+                self.logger,
+                queue_size=self.config['training'].get('async_save_queue_size', 10)
+            )
+            self.async_saver.start_worker()
+        else:
+            self.async_saver = None
     
     def _setup_ddp(self):
         """Setup Distributed Data Parallel."""
@@ -210,7 +220,7 @@ class Trainer:
             milestones.append(warmup_epochs)
 
         # Adjust T_max for cosine scheduler when using warmup
-        max_epochs = cfg['training'].get('max_epochs', 20)
+        max_epochs = cfg.get('max_epochs', 20)
         cosine_t_max = max_epochs - warmup_epochs if warmup_epochs > 0 else max_epochs
         
         cosine_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -354,33 +364,41 @@ class Trainer:
         self.logger.info(f"Val epoch {self.current_epoch} metrics: {dict(epoch_m)}")
         return dict(epoch_m)
     
-    def save_predictions(self, epoch: int):
+    def save_predictions_async(self, epoch: int):
         """
-        Save subjects' full image, GT mask, and prediction as volumes for viewer compatibility.
-        Optimized: single pass for metadata and predictions, early filtering, batch filtering.
+        Collect prediction data and queue it for async saving.
+        This method returns quickly to avoid blocking training.
         """
-        if self.global_rank != 0:
+        if self.global_rank != 0 or not self.async_saver:
             return
         
         if not self.predictions_dir:
             self.logger.warning("No predictions_dir configured, skipping prediction saving")
             return
 
-        out_dir = self.predictions_dir / f"epoch_{epoch}"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        self.logger.info(f"Saving predictions to {out_dir}")
+        num_subjects = self.config['training'].get('num_save_subjects', 3)
+        self.logger.info(f"Collecting {num_subjects} predictions for async saving...")
         
+        # Collect prediction data (same logic as before, but store in memory)
+        prediction_data = self._collect_prediction_data(num_subjects)
+        
+        # Queue for async saving
+        success = self.async_saver.queue_prediction_save(epoch, prediction_data)
+        if success:
+            self.logger.info(f"Predictions for epoch {epoch} queued for async saving")
+        else:
+            self.logger.warning(f"Failed to queue predictions for epoch {epoch} - queue full")
 
-        num_subjects = self.config['dataset'].get('validation_subject_viewer', 10)
-        self.logger.info(f"Streaming out {num_subjects} random predictions to disk for viewing…")
+    def _collect_prediction_data(self, num_subjects: int) -> Dict[str, Any]:
+        """Collect all prediction data needed for saving."""
         self.model.eval()
-
         mask_threshold = self.config['inference'].get('mask_threshold', 0.5)
 
-        # 1. First pass: collect all subject IDs and slice indices
+        # 1. First pass: collect metadata
         subject_slices = defaultdict(set)
         subject_image_paths = {}
         subject_mask_paths = defaultdict(dict)
+        
         for batch in self.val_dataloader:
             for i in range(len(batch['subject_id'])):
                 subj = str(batch['subject_id'][i])
@@ -392,116 +410,62 @@ class Trainer:
                 if (bone not in subject_mask_paths[subj]) and ('mask_path' in batch):
                     subject_mask_paths[subj][bone] = batch['mask_path'][i]
 
-        # 2. Random sampling of subjects
+        # 2. Random sampling
         all_subjects = list(subject_slices.keys())
         if num_subjects is not None and num_subjects < len(all_subjects):
             selected_subjects = set(random.sample(all_subjects, num_subjects))
         else:
             selected_subjects = set(all_subjects)
-        
-        self.logger.info(f"Saving predictions for subjects: {selected_subjects}")
 
-        # 3. Precompute number of slices for each subject
+        # 3. Collect predictions
         subject_num_slices = {subj: max(zs) + 1 for subj, zs in subject_slices.items()}
-
-        # 4. Copy original image to subject dir
-        for subj in selected_subjects:
-            subj_dir = out_dir / subj
-            orig_img_path = subject_image_paths.get(subj)
-            subj_dir.mkdir(parents=True, exist_ok=True)
-            if orig_img_path is not None and os.path.exists(orig_img_path):
-                shutil.copy(orig_img_path, str(subj_dir / "image.nii.gz"))
-                self.logger.info(f"Copied original image for subject {subj} to {subj_dir / 'image.nii.gz'}")
-            else:
-                self.logger.warning(f"Original image not found for subject {subj}, skipping copy.")
-
-        # 5. Single pass: accumulate predictions and metadata for selected subjects only
         subject_pred_masks = {}
+
         with torch.no_grad():
             for batch in self.val_dataloader:
-                # Filter batch for selected subjects
                 batch_subjects = [str(sid) for sid in batch['subject_id']]
                 if not any(subj in selected_subjects for subj in batch_subjects):
-                    continue  # Skip batch if no selected subjects
+                    continue
 
                 batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
 
                 with autocast(enabled=self.use_amp):
                     out = self.model(batch)
                 preds = out.get('pred_gmasks', out.get('predictions', {}).get('pred_gmasks'))
+                
                 if preds is None:
-                    self.logger.warning("No predictions in batch; using zeros")
                     raise ValueError("No predictions found in model output")
-                else:
-                    preds = torch.sigmoid(preds)  # Convert logits to probabilities
-
+                
+                preds = torch.sigmoid(preds)
                 batch_size = preds.shape[0]
+                
                 for i in range(batch_size):
                     subj = str(batch['subject_id'][i])
                     if subj not in selected_subjects:
-                        continue  # Only process selected subjects
+                        continue
 
                     bone = str(batch['bone_name'][i])
                     z = int(batch['slice_idx'][i].item())
 
                     pred_np = preds[i].detach().cpu().numpy()
-                    pred_np = np.squeeze(pred_np)  # Remove all singleton dimensions
-
-                    self.logger.debug(f"{subj} {bone} raw preds: min={preds[i].min()}, max={preds[i].max()}, mean={preds[i].mean()}, nonzero={(preds[i]>0).sum()}")
-
-                    # Threshold to binary mask
+                    pred_np = np.squeeze(pred_np)
                     pred_np = (pred_np > mask_threshold).astype(np.uint8)
 
-                    # Initialize accumulator before shape check/assignment
                     if (subj, bone) not in subject_pred_masks:
                         if pred_np.ndim != 2:
-                            raise ValueError(f"Expected 2D mask after squeeze, got shape {pred_np.shape} for subject {subj}, bone {bone}, slice {z}")
+                            raise ValueError(f"Expected 2D mask after squeeze, got shape {pred_np.shape}")
                         H, W = pred_np.shape
                         D = subject_num_slices[subj]
                         subject_pred_masks[(subj, bone)] = np.zeros((H, W, D), dtype=np.uint8)
 
-                    # Shape check before assignment
-                    if pred_np.shape != subject_pred_masks[(subj, bone)][:, :, z].shape:
-                        self.logger.error(
-                            f"Shape mismatch: pred_np {pred_np.shape} vs accumulator {subject_pred_masks[(subj, bone)][:, :, z].shape} "
-                            f"for subject {subj}, bone {bone}, slice {z}"
-                        )
-                        raise ValueError(
-                            f"Shape mismatch: pred_np {pred_np.shape} vs accumulator {subject_pred_masks[(subj, bone)][:, :, z].shape} "
-                            f"for subject {subj}, bone {bone}, slice {z}"
-                        )
+                    subject_pred_masks[(subj, bone)][:, :, z] = pred_np
 
-                    subject_pred_masks[(subj, bone)][:, :, z] = pred_np.astype(np.uint8)
+        return {
+            'subject_pred_masks': subject_pred_masks,
+            'subject_image_paths': {subj: path for subj, path in subject_image_paths.items() if subj in selected_subjects},
+            'subject_mask_paths': {subj: masks for subj, masks in subject_mask_paths.items() if subj in selected_subjects}
+        }    
 
-        # 6. Resample and save predictions for each mask
-        for (subj, bone), pred_vol in subject_pred_masks.items():
-            if subj in selected_subjects:
-                subj_dir = out_dir / subj
-                # Copy original GT mask
-                orig_mask_path = subject_mask_paths.get(subj, {}).get(bone)
-                if orig_mask_path is not None and os.path.exists(orig_mask_path):
-                    shutil.copy(orig_mask_path, str(subj_dir / f"{bone}_mask.nii.gz"))
-                    orig_mask_nii = nib.load(orig_mask_path)
-                    orig_shape = orig_mask_nii.shape
-                    orig_affine = orig_mask_nii.affine
-                else:
-                    self.logger.warning(f"Original mask not found for subject {subj}, bone {bone}, skipping copy.")
-                    orig_shape = pred_vol.shape
-                    orig_affine = np.eye(4)
-                # Resample prediction to original shape (nearest)
-                pred_resampled = scipy.ndimage.zoom(
-                    pred_vol,
-                    [orig_shape[0]/pred_vol.shape[0],
-                    orig_shape[1]/pred_vol.shape[1],
-                    orig_shape[2]/pred_vol.shape[2]],
-                    order=0
-                )
-                # Save prediction mask
-                self.logger.info(f"Prediction mask for subject {subj}, bone {bone}, nonzero={(pred_resampled > 0).sum()}")
-                self.logger.info(f"GT Mask for subject {subj}, bone {bone}, nonzero={(orig_mask_nii.get_fdata() > 0).sum()}")
-                
-                nib.save(nib.Nifti1Image(pred_resampled, orig_affine), str(subj_dir / f"{bone}_pred_mask.nii.gz"))
-    
     def _log_epoch_metrics(self, metrics: Dict[str, float]):
         """Log metrics with retry and batching."""
         try:
@@ -547,6 +511,13 @@ class Trainer:
             mlflow.log_metrics(metrics, step=step)
         except Exception as e:
             self.logger.warning(f"MLflow val step log failed: {e}")
+
+    def log_async_status(self):
+        """Log status of async prediction saving."""
+        if self.async_saver:
+            queue_size = self.async_saver.get_queue_size()
+            is_active = self.async_saver.active_saves.is_set()
+            self.logger.info(f"Async saver: queue={queue_size}, active={is_active}")
     
     def save_checkpoint(self, epoch: int, metrics: Dict[str, float]):
         
@@ -583,21 +554,35 @@ class Trainer:
 
     def train(self, num_epochs: int):
         self.logger.info(f"Starting training for {num_epochs} epochs")
-        
+        self.logger.debug(f"Training config: {self.config}")
+
         try:
             for epoch in range(num_epochs):
                 self.current_epoch = epoch
                 self.logger.info(f"{'='*20} Start Epoch {epoch}/{num_epochs-1} {'='*20} ")
                 
-                if epoch == self.config['training'].get('warmup_epochs', 0):
-                    self.logger.info(f"Warmup epochs completed, switching to full training mode.")
+                if epoch == self.config['training']['scheduler'].get('warmup_epochs'):
+                    self.logger.info(f"{self.config['training']['scheduler'].get('warmup_epochs')} Warmup epochs completed, switching to full training mode.")
 
                 # set DDP seed
                 if hasattr(self.train_dataloader, 'sampler') and hasattr(self.train_dataloader.sampler, 'set_epoch'):
                     self.train_dataloader.sampler.set_epoch(epoch)
                 
+                # Synchronize before training
+                if self.world_size > 1:
+                    dist.barrier()
+                    
                 train_m = self.train_epoch()
+                
+                # Synchronize after training
+                if self.world_size > 1:
+                    dist.barrier()
+                    
                 val_m   = self.validate_epoch()
+
+                # Synchronize after validation
+                if self.world_size > 1:
+                    dist.barrier()
 
                 all_m   = {**train_m, **val_m}
                                  
@@ -608,22 +593,45 @@ class Trainer:
                     improved = (cur > self.best_metric) if mode=='max' else (cur < self.best_metric)
                     self._log_epoch_metrics(all_m)
 
-                    if (improved and self.current_epoch % self.config['training'].get('checkpoint_n_epochs',5) == 0) or (self.current_epoch == num_epochs - 1):
+                    if improved and ((self.current_epoch % self.config['training'].get('checkpoint_n_epochs',5) == 0) or (self.current_epoch == num_epochs - 1)):
                         self.logger.info(f"🥇 New best {mon}: {cur:.4f} (prev: {self.best_metric:.4f})")
                         self.best_metric = cur
                         self.best_epoch = epoch
                         self.save_checkpoint(epoch, all_m)
-                        self.save_predictions(epoch)
-                        self.logger.info(f"💾 Checkpoint and predictions saved for new best model.")
-                    elif not improved and self.current_epoch % self.config['training'].get('checkpoint_n_epochs',5) == 0:
+                        self.save_predictions_async(epoch)
+                        self.log_async_status()
+                        self.logger.info(f"💾 Checkpoint saved and predictions queued for epoch {epoch}")
+
+                    elif not improved and ((self.current_epoch % self.config['training'].get('checkpoint_n_epochs',5) == 0) or (self.current_epoch == num_epochs - 1)):
                         self.logger.info(f"⏳ No improvement in {mon}: {cur:.4f} (best: {self.best_metric:.4f})")
             
+                # Final synchronization for the epoch
                 if self.world_size > 1:
                     dist.barrier()
+
+            if self.global_rank == 0 and self.async_saver:
+                self.logger.info("Waiting for async prediction saves to complete...")
+                self.log_async_status()
+                if self.async_saver.wait_for_completion(timeout=self.config['training'].get('async_save_timeout', 120)):
+                    self.logger.info("All async saves completed successfully")
+                else:
+                    self.logger.warning("Some async saves may not have completed")
+                
+                self.log_async_status()
+                self.async_saver.stop_worker()
         
 
             self.logger.info(f"🏁 Training completed. Best {self.config['training'].get('monitor_metric', 'val_dice_score')}: {self.best_metric:.4f} at epoch {self.best_epoch} 🏁")
 
         except Exception as e:
             self.logger.error(f"Training failed at epoch {self.current_epoch}: {e}")
+
+            # Clean shutdown of async saver
+            if self.global_rank == 0 and self.async_saver:
+                self.async_saver.stop_worker()
             raise
+    
+    def __del__(self):
+        """Ensure async saver is properly shut down."""
+        if hasattr(self, 'async_saver') and self.async_saver:
+            self.async_saver.stop_worker()
