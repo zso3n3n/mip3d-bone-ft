@@ -4,7 +4,7 @@ logging:
 training:
   max_epochs: 10
   batch_size: 8
-  accumulate_grad_batches: 2
+  accumulate_grad_batches: 1
   step_logging: false
   log_every_n_steps: 500
   use_amp: false
@@ -24,8 +24,8 @@ training:
   distributed: true
   world_size: 16
   ddp:
-    find_unused_parameters: false
-    static_graph: true
+    find_unused_parameters: true
+    static_graph: false
     gradient_as_bucket_view: true
     broadcast_buffers: false
     bucket_cap_mb: 100
@@ -37,18 +37,18 @@ training:
     betas: [0.9, 0.999]
     eps: !!float 1e-8
     component_lr:
-      backbone: 1e-4
-      pixel_decoder: 5e-5
-      seg_predictor: 1e-5
-      text_encoder: 5e-5
-      language_encoder: 2.5e-6
-      bone_classifier: 1e-3
-      object_existence_head: 1e-3
-      default: 1e-4
+      backbone: 2e-4
+      pixel_decoder: 1e-4
+      seg_predictor: 2e-5
+      text_encoder: 1e-4
+      language_encoder: 5e-6
+      bone_classifier: 2e-3
+      object_existence_head: 2e-3
+      default: 2e-4
   
   # Scheduler
   scheduler:
-    type: 'step'
+    type: 'cosine' # ['step', 'cosine', 'none']
     eta_min: 1e-5
 
 inference:
@@ -62,10 +62,10 @@ dataset:
   seed: 123
 
   # Training and Validation Sampling
-  train_slice_sample_percent: 0.9
+  train_slice_sample_percent: 1
   train_positive_slice_ratio: 0.95
   val_slice_sample_percent: 1
-  subject_sample_percent: 0.03
+  subject_sample_percent: 0.1
   
   augmentation:
     rotation_range: 10
@@ -129,7 +129,7 @@ loss:
     tversky:
       alpha: 0.3
       beta: 0.7
-  object_existence_weight: 0.2
-  bone_classification_weight: 0.02
+  object_existence_weight: 0.05
+  bone_classification_weight: 0.005
   bone_classification_loss_smoothing: 0.0
   pos_weight: 10

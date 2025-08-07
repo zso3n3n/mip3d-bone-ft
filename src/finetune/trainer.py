@@ -217,16 +217,20 @@ class Trainer:
                 T_max=max_epochs,
                 eta_min=float(cfg['scheduler'].get('eta_min', 1e-5))
             )
-        else:
+        elif cfg['scheduler'].get('type') == 'step':
             self.logger.info("Using StepLR scheduler")
             sched = torch.optim.lr_scheduler.StepLR(
                 opt,
                 step_size=4,
                 gamma=0.7
             )
-
-
-        
+        else:
+            self.logger.info("Using no scheduler (constant learning rates)")
+            sched = torch.optim.lr_scheduler.LambdaLR(
+                opt,
+                lr_lambda=lambda epoch: 1.0
+            )
+      
         return opt, sched
     
     def train_epoch(self) -> Dict[str, float]:
@@ -234,6 +238,18 @@ class Trainer:
         epoch_m = defaultdict(float)
         n = len(self.train_dataloader)
         start = time.time()
+
+        # Log parameter info at start of epoch
+        total_params = sum(p.numel() for p in self.model.parameters())
+        trainable_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+        self.logger.info(f"Total params: {total_params:,}, Trainable: {trainable_params:,}")
+        
+        # Store initial parameter values to check if they change
+        if self.current_epoch == 0:
+            self.initial_param_hash = {}
+            for name, param in self.model.named_parameters():
+                if param.requires_grad:
+                    self.initial_param_hash[name] = param.data.clone()
         
         # Log learning rates at the start of each epoch
         self.logger.info(f"Learning rates at epoch {self.current_epoch}:")
@@ -278,16 +294,12 @@ class Trainer:
                 total.backward()
                 grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=2.0)
                 
-                if not torch.isfinite(grad_norm) or grad_norm > 10.0:
-                    self.logger.warning(f"⚠️ Gradient issue detected: {grad_norm} - Skipping update")
+                if not torch.isfinite(grad_norm) or grad_norm > 20.0:
+                    self.logger.warning(f"Gradient norm warning: {grad_norm} - Skipping update")
                     self.optimizer.zero_grad()
                     continue
                     
                 self.optimizer.step()
-            
-            # Step the scheduler if using OneCycleLR (needs per-batch updates)
-            if isinstance(self.scheduler, torch.optim.lr_scheduler.OneCycleLR):
-                self.scheduler.step()
             
             with torch.no_grad():
                 preds = out.get('pred_gmasks', out.get('predictions', {}).get('pred_gmasks'))
@@ -319,12 +331,20 @@ class Trainer:
         for k in epoch_m:
             epoch_m[k] /= n
         
-        # Step scheduler if using CosineAnnealingLR (epoch-based)
-        if isinstance(self.scheduler, torch.optim.lr_scheduler.CosineAnnealingLR):
-            self.scheduler.step()
+        # Step scheduler
+        self.scheduler.step()
         
         self.logger.info(f"Train epoch {self.current_epoch} done in {time.time()-start:.2f}s")
         self.logger.info(f"Train epoch {self.current_epoch} metrics: {dict(epoch_m)}")
+
+        if hasattr(self, 'initial_param_hash'):
+            changed_params = 0
+            for name, param in self.model.named_parameters():
+                if name in self.initial_param_hash and param.requires_grad:
+                    if not torch.equal(param.data, self.initial_param_hash[name]):
+                        changed_params += 1
+            self.logger.debug(f"Parameters that changed this epoch: {changed_params}/{len(self.initial_param_hash)}")
+    
 
         return dict(epoch_m)
     
