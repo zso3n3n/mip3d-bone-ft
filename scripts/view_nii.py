@@ -206,10 +206,10 @@ class NIfTIViewer:
         print(f"🧠 Image shape: {self.shape} | voxel dtype: {self.image.dtype}")
         print(f"├── GT masks: {len(self.masks)}")
         for k, m in self.masks.items():
-            print(f"│   ├─ {k:20s}  Nonzero voxels={int(m.sum()):8,d};  slices={np.count_nonzero(m.any(axis=(0,1)))}")
+            print(f"│   ├─ {k:20s}  Nonzero voxels={int(m.sum()):8,d}, None-zero slices={np.count_nonzero(m.any(axis=(0,1)))}; total voxels={m.size}, total slices={m.shape[2]}")
         print(f"└── Predicted masks: {len(self.pred_masks)}")
         for k, m in self.pred_masks.items():
-            print(f"    ├─ {k:20s}  Nonzero voxels={int(m.sum()):8,d};  slices={np.count_nonzero(m.any(axis=(0,1)))}")
+            print(f"    ├─ {k:20s}  Nonzero voxels={int(m.sum()):8,d}, Non-zero slices={np.count_nonzero(m.any(axis=(0,1)))}; total voxels={m.size}, total slices={m.shape[2]}")
 
 
 

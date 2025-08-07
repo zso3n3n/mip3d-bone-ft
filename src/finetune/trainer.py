@@ -103,11 +103,11 @@ class Trainer:
         self.logger.info("✅ Optimizer and scheduler initialized")
         
         # mixed precision
-        self.use_amp = config['training'].get('mixed_precision', True)
+        self.use_amp = config['training'].get('use_amp', False)
         if self.use_amp:
             self.scaler = GradScaler(
-                init_scale=2.**14,
-                growth_factor=2.0,        
+                init_scale=2.**8,
+                growth_factor=1.2,        
                 backoff_factor=0.5,        
                 growth_interval=2000 
             )
@@ -143,11 +143,11 @@ class Trainer:
             self.model = DDP(
                 self.model,
                 device_ids=[self.local_rank],
-                find_unused_parameters=ddp_conf.get('find_unused_parameters', False),
-                static_graph=ddp_conf.get('static_graph', True),
-                gradient_as_bucket_view=ddp_conf.get('gradient_as_bucket_view', True),
+                find_unused_parameters=ddp_conf.get('find_unused_parameters', True),
+                static_graph=ddp_conf.get('static_graph', False),
+                gradient_as_bucket_view=ddp_conf.get('gradient_as_bucket_view', False),
                 broadcast_buffers=ddp_conf.get('broadcast_buffers', True),
-                bucket_cap_mb=ddp_conf.get('bucket_cap_mb', 25)
+                bucket_cap_mb=ddp_conf.get('bucket_cap_mb', 200)
             )
             self.logger.info(f"DDP enabled on {self.world_size} GPUs")
         else:
@@ -177,10 +177,13 @@ class Trainer:
             'bone_classifier': ['bone_classifier'],
             'object_existence_head': ['object_existence_head']
         }
+        
+        
+        # Create parameter groups with their target learning rates
         for comp, lr in comp_lr.items():
             if comp == 'default' or comp in frozen:
                 continue
-            lr = float(lr)
+            target_lr = float(lr)
             for path in mapping.get(comp, []):
                 mod = model
                 for part in path.split('.'):
@@ -190,54 +193,39 @@ class Trainer:
                 if mod:
                     params = [p for p in mod.parameters() if p.requires_grad]
                     if params:
-                        add_group(params, lr, comp)
+                        add_group(params, target_lr, comp)
         
         # default group
         rem = [p for p in model.parameters() if p.requires_grad and id(p) not in assigned]
         if rem:
-            add_group(rem, float(comp_lr.get('default', 1e-4)), 'default')
+            target_lr = float(comp_lr.get('default', 1e-4))
+            add_group(rem, target_lr, 'default')
         
+        # Create optimizer with target learning rates
         opt = torch.optim.AdamW(
             groups,
             weight_decay=cfg['optimizer']['weight_decay'],
             betas=cfg['optimizer']['betas'],
             eps=cfg['optimizer']['eps']
         )
-
-        # Scheduler setup
-        warmup_epochs = cfg['scheduler'].get('warmup_epochs', 0)
-        schedulers = []
-        milestones = []
-
-        if warmup_epochs > 0:
-            warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
-                opt,
-                start_factor=cfg['scheduler'].get('warmup_start_factor', 0.1),
-                end_factor=1.0,
-                total_iters=warmup_epochs
-            )
-            schedulers.append(warmup_scheduler)
-            milestones.append(warmup_epochs)
-
-        # Adjust T_max for cosine scheduler when using warmup
-        max_epochs = cfg.get('max_epochs', 20)
-        cosine_t_max = max_epochs - warmup_epochs if warmup_epochs > 0 else max_epochs
         
-        cosine_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            opt,
-            T_max=cosine_t_max,
-            eta_min=float(cfg['scheduler']['eta_min'])
-        )
-        schedulers.append(cosine_scheduler)
-
-        if warmup_epochs > 0:
-            sched = torch.optim.lr_scheduler.SequentialLR(
+        max_epochs = cfg['max_epochs']
+        if cfg['scheduler'].get('type') == 'cosine':
+            self.logger.info("Using CosineAnnealingLR scheduler")
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(
                 opt,
-                schedulers=schedulers,
-                milestones=milestones
+                T_max=max_epochs,
+                eta_min=float(cfg['scheduler'].get('eta_min', 1e-5))
             )
         else:
-            sched = cosine_scheduler
+            self.logger.info("Using StepLR scheduler")
+            sched = torch.optim.lr_scheduler.StepLR(
+                opt,
+                step_size=4,
+                gamma=0.7
+            )
+
+
         
         return opt, sched
     
@@ -247,23 +235,21 @@ class Trainer:
         n = len(self.train_dataloader)
         start = time.time()
         
+        # Log learning rates at the start of each epoch
+        self.logger.info(f"Learning rates at epoch {self.current_epoch}:")
+        for i, group in enumerate(self.optimizer.param_groups):
+            self.logger.info(f"  Group {i} ({group.get('name', 'unnamed')}): LR = {group['lr']:.8g}")
+        
         for idx, batch in enumerate(self.train_dataloader):
             bstart = time.time()
             batch = {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
-
-            mask = batch['mask']
-            self.logger.debug(f"GT Mask stats: min={mask.min().item()}, max={mask.max().item()}, mean={mask.float().mean().item()}, dtype={mask.dtype}")
-
-            img = batch['image']
-            self.logger.debug(f"Input image stats: min={img.min().item()}, max={img.max().item()}, mean={img.mean().item()}, std={img.std().item()}")
-
             
             with autocast(enabled=self.use_amp):
                 out = self.model(batch)
                 preds = out.get('pred_gmasks', out.get('predictions', {}).get('pred_gmasks'))
         
                 if preds is not None:
-                    self.logger.debug(f"Raw preds stats: min={preds.min().item()}, max={preds.max().item()}, mean={preds.mean().item()}, dtype={preds.dtype}")
+                    pass
                 else:
                     self.logger.warning("No predictions in train output; using zeros")
                     preds = torch.zeros_like(batch['mask'])
@@ -271,21 +257,37 @@ class Trainer:
                 losses = self.loss_fn(out, batch)
                 total = losses['total']
 
-            if not torch.isfinite(total) and self.local_rank == 0:
+            if not torch.isfinite(total):
                 self.logger.error(f"Non-finite loss detected: {total}")
-                raise ValueError("Non-finite loss encountered!")
+                self.logger.error(f"Loss components: {losses}")
+                # Skip this batch instead of crashing
+                continue
             
             self.optimizer.zero_grad()
+            
             if self.use_amp:
                 self.scaler.scale(total).backward()
                 self.scaler.unscale_(self.optimizer)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                
+                # Clip gradients
+                grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=2.0)
+                                    
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
             else:
                 total.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=2.0)
+                
+                if not torch.isfinite(grad_norm) or grad_norm > 10.0:
+                    self.logger.warning(f"⚠️ Gradient issue detected: {grad_norm} - Skipping update")
+                    self.optimizer.zero_grad()
+                    continue
+                    
                 self.optimizer.step()
+            
+            # Step the scheduler if using OneCycleLR (needs per-batch updates)
+            if isinstance(self.scheduler, torch.optim.lr_scheduler.OneCycleLR):
+                self.scheduler.step()
             
             with torch.no_grad():
                 preds = out.get('pred_gmasks', out.get('predictions', {}).get('pred_gmasks'))
@@ -305,18 +307,25 @@ class Trainer:
                     if k != 'total':
                         loss_components.append(f"{k}: {v.item():.4f}")
                 loss_str = ", ".join(loss_components)
-                self._log_step_metrics(self.global_step, losses, bm)
-                self.logger.info(f"E{self.current_epoch} B{idx}/{n} Loss {total:.4f} ({loss_str})")            
+                
+                if self.config['training'].get('step_logging', False):
+                    self._log_step_metrics(self.global_step, losses, bm)
+
+                self.logger.info(f"E{self.current_epoch} B{idx}/{n} Loss {total:.4f} ({loss_str}) Gradient Norm: {grad_norm:.4f}")
             
             self.global_step += 1
         
-        # average + LR step
+        # Average metrics
         for k in epoch_m:
             epoch_m[k] /= n
-        self.scheduler.step()
+        
+        # Step scheduler if using CosineAnnealingLR (epoch-based)
+        if isinstance(self.scheduler, torch.optim.lr_scheduler.CosineAnnealingLR):
+            self.scheduler.step()
+        
         self.logger.info(f"Train epoch {self.current_epoch} done in {time.time()-start:.2f}s")
         self.logger.info(f"Train epoch {self.current_epoch} metrics: {dict(epoch_m)}")
-    
+
         return dict(epoch_m)
     
     def validate_epoch(self) -> Dict[str, float]:
@@ -355,7 +364,9 @@ class Trainer:
                         if k != 'total':
                             loss_components.append(f"{k}: {v.item():.4f}")
                     loss_str = ", ".join(loss_components)
-                    self._log_val_step_metrics(self.global_step, losses, bm)
+                    if self.global_rank == 0 and self.config['training'].get('step_logging', False):
+                        self._log_val_step_metrics(self.global_step, losses, bm)
+
                     self.logger.info(f"E{self.current_epoch} B{idx}/{n} ValLoss {total:.4f} ({loss_str})")
 
         for k in epoch_m:
@@ -561,9 +572,6 @@ class Trainer:
                 self.current_epoch = epoch
                 self.logger.info(f"{'='*20} Start Epoch {epoch}/{num_epochs-1} {'='*20} ")
                 
-                if epoch == self.config['training']['scheduler'].get('warmup_epochs'):
-                    self.logger.info(f"{self.config['training']['scheduler'].get('warmup_epochs')} Warmup epochs completed, switching to full training mode.")
-
                 # set DDP seed
                 if hasattr(self.train_dataloader, 'sampler') and hasattr(self.train_dataloader.sampler, 'set_epoch'):
                     self.train_dataloader.sampler.set_epoch(epoch)
@@ -572,7 +580,15 @@ class Trainer:
                 if self.world_size > 1:
                     dist.barrier()
                     
-                train_m = self.train_epoch()
+                try:
+                    train_m = self.train_epoch()
+                except RuntimeError as e:
+                    if "CUDA out of memory" in str(e):
+                        self.logger.error(f"CUDA OOM in train epoch {epoch}: {e}")
+                        torch.cuda.empty_cache()
+                    else:
+                        self.logger.error(f"Error in train epoch {epoch}: {e}")
+                        raise
                 
                 # Synchronize after training
                 if self.world_size > 1:
@@ -625,6 +641,12 @@ class Trainer:
 
         except Exception as e:
             self.logger.error(f"Training failed at epoch {self.current_epoch}: {e}")
+
+            if self.world_size > 1 and dist.is_initialized():
+                try:
+                    dist.destroy_process_group()
+                except:
+                    pass
 
             # Clean shutdown of async saver
             if self.global_rank == 0 and self.async_saver:

@@ -64,7 +64,6 @@ class FocalLoss(nn.Module):
             ce_loss = F.cross_entropy(predictions, targets.squeeze(1).long(), reduction='none')
             pt = torch.exp(-ce_loss)
         else:
-            # Remove sigmoid and use binary_cross_entropy_with_logits for autocast safety
             if targets.dim() == 3:
                 targets = targets.unsqueeze(1)
             

@@ -6,6 +6,8 @@ A fine-tuning pipeline for MedImageParse3D focused on bone segmentation in medic
 
 This repository implements a data preprocessing and model fine-tuning pipeline for 3D medical image segmentation. The project leverages the MedImageParse3D model and creates specialized datasets from TotalSegmentator v2.01 data to improve bone segmentation performance for specific anatomical regions.
 
+![Sample](docs/viewer_image.png)
+
 ## Purpose
 
 - **Data Preprocessing**: Extract and filter TotalSegmentator data to focus on knee, shoulder, and hip joints

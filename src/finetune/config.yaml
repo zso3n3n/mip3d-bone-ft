@@ -3,21 +3,22 @@ logging:
 
 training:
   max_epochs: 10
-  batch_size: 24
+  batch_size: 8
   accumulate_grad_batches: 2
+  step_logging: false
   log_every_n_steps: 500
-  use_amp: true
+  use_amp: false
 
   # Main val metric
   monitor_metric: "val_dice_score"
   monitor_mode: "max"
-  metrics: ["dice", "iou"]
+  metrics: ["dice"]
   
   # Predictions and Checkpoint saving
   checkpoint_n_epochs: 3
-  async_save_queue_size: 12
+  async_save_queue_size: 8
   async_save_timeout: 180
-  num_save_subjects: 3
+  num_save_subjects: 1
 
   # DDP
   distributed: true
@@ -27,7 +28,7 @@ training:
     static_graph: true
     gradient_as_bucket_view: true
     broadcast_buffers: false
-    bucket_cap_mb: 50
+    bucket_cap_mb: 100
   
   # Optimizer and Learning Rates
   optimizer:
@@ -36,20 +37,19 @@ training:
     betas: [0.9, 0.999]
     eps: !!float 1e-8
     component_lr:
-      backbone: !!float 1e-4
-      pixel_decoder: !!float 5e-5
-      seg_predictor: !!float 1e-5
-      text_encoder: !!float 2e-5
-      language_encoder: !!float 1e-6
-      bone_classifier: !!float 1e-3
-      object_existence_head: !!float 1e-3
-      default: !!float 1e-4
+      backbone: 1e-4
+      pixel_decoder: 5e-5
+      seg_predictor: 1e-5
+      text_encoder: 5e-5
+      language_encoder: 2.5e-6
+      bone_classifier: 1e-3
+      object_existence_head: 1e-3
+      default: 1e-4
   
   # Scheduler
   scheduler:
-    warmup_epochs: 2
-    warmup_start_factor: 0.01
-    eta_min: 1e-7
+    type: 'step'
+    eta_min: 1e-5
 
 inference:
   mask_threshold: 0.25
@@ -62,10 +62,10 @@ dataset:
   seed: 123
 
   # Training and Validation Sampling
-  train_slice_sample_percent: 0.8
-  train_positive_slice_ratio: 0.9
+  train_slice_sample_percent: 0.9
+  train_positive_slice_ratio: 0.95
   val_slice_sample_percent: 1
-  subject_sample_percent: 0.5
+  subject_sample_percent: 0.03
   
   augmentation:
     rotation_range: 10
@@ -116,20 +116,20 @@ model:
 
 loss:
   segmentation_loss:
-    metrics: ["dice", "tversky"]
+    metrics: ["dice", "focal", "tversky"]
     weights:
-      dice: 0.6
-      focal: 0.0
-      tversky: 0.4
+      dice: 0.4
+      focal: 0.3
+      tversky: 0.3
     dice:
-      smooth: 1.0
+      smooth: 0.0001
     focal:
-      alpha: 0.5
-      gamma: 3.0
+      alpha: 0.25
+      gamma: 2.0
     tversky:
-      alpha: 0.6
-      beta: 0.3
-  object_existence_weight: 0.5
-  bone_classification_weight: 0.05
+      alpha: 0.3
+      beta: 0.7
+  object_existence_weight: 0.2
+  bone_classification_weight: 0.02
   bone_classification_loss_smoothing: 0.0
-  pos_weight: 1.0
+  pos_weight: 10
