@@ -108,7 +108,6 @@ def create_model(config: Dict, checkpoint_path: str):
         # Create the new fine-tuned model
         model = create_ft_model(config, checkpoint_path)
         
-        logging.info("✅ Fine-tuned model created successfully")
         return model
         
     except Exception as e:
@@ -141,25 +140,19 @@ def main():
     # Setup distributed backend
     local_rank, world_size, global_rank = initialize_distributed_backend()
 
-    # Setup logging for AzureML with better visibility
-    # Configure root logger to ensure all logs are captured
-    root_logger = logging.getLogger()
-    root_logger.setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
-    
-    # Remove existing handlers to avoid conflicts
-    for handler in root_logger.handlers[:]:
-        root_logger.removeHandler(handler)
-    
-    # Create console handler with formatting
+    # Setup Logger
+    logger = logging.getLogger()
+    if global_rank == 0:
+        log_level = config.get('logging', {}).get('level', 'INFO').upper()
+        logger.setLevel(getattr(logging, log_level, logging.INFO))
+    else:
+        logger.setLevel(logging.CRITICAL)
+
+    # logger format
+    formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
     console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
-    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
     console_handler.setFormatter(formatter)
-    root_logger.addHandler(console_handler)
-    
-    # Ensure all relevant loggers use this configuration
-    logging.getLogger('__main__').setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
-    logging.getLogger('train').setLevel(logging.INFO if local_rank == 0 else logging.WARNING)
+    logger.addHandler(console_handler)
     
     # Force flush for AzureML
     sys.stdout.flush()
@@ -185,20 +178,23 @@ def main():
         output_dir = Path(args.output_dir)
         model_dir = output_dir / "model"
         evaluation_dir = output_dir / "evaluation"
+        predictions_dir = output_dir / "preds"
         
         # Create directories if they don't exist (only on main process)
         if local_rank == 0:
             model_dir.mkdir(parents=True, exist_ok=True)
             evaluation_dir.mkdir(parents=True, exist_ok=True)
+            predictions_dir.mkdir(parents=True, exist_ok=True)
         
         # Override config with remaining CLI arguments and directory paths
         config['training']['checkpoint_dir'] = str(model_dir)
         config['training']['evaluation_dir'] = str(evaluation_dir)
+        config['training']['predictions_dir'] = str(predictions_dir)
         
                
         # Create model using refactored fine-tuning architecture
         if local_rank == 0:
-            logging.info("Creating model...")
+            logger.info("Creating model...")
         
         model = create_model(config, args.checkpoint)
         model.to(device)
@@ -206,16 +202,16 @@ def main():
         if local_rank == 0:
             trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
             total_params = sum(p.numel() for p in model.parameters())
-            logging.info("✅ Model created successfully!")
-            logging.info(f"Total parameters: {total_params:,}")
-            logging.info(f"Trainable parameters: {trainable_params:,}")
-            logging.info(f"Model moved to device: {device}")
-            logging.info(f"Checkpoint loaded from: {args.checkpoint}")
-        
+            logger.info("✅ Model created successfully!")
+            logger.info(f"Total parameters: {total_params:,}")
+            logger.info(f"Trainable parameters: {trainable_params:,}")
+            logger.info(f"Model moved to device: {device}")
+            logger.info(f"Checkpoint loaded from: {args.checkpoint}")
+
         # Create dataloaders
         if local_rank == 0:
-            logging.info(f"Creating dataloaders with split configuration: train={config['dataset']['train_split']:.1%}, val={config['dataset']['val_split']:.1%}, test={config['dataset']['test_split']:.1%}")
-        
+            logger.info(f"Creating dataloaders with split configuration: train={config['dataset']['train_split']:.1%}, val={config['dataset']['val_split']:.1%}, test={config['dataset']['test_split']:.1%}")
+
         train_loader, val_loader, test_loader = create_dataloaders(
             data_path=config['dataset']['data_path'],
             config=config,
@@ -227,10 +223,8 @@ def main():
             train_samples = len(train_loader.dataset) if hasattr(train_loader.dataset, '__len__') else 'Unknown'
             val_samples = len(val_loader.dataset) if hasattr(val_loader.dataset, '__len__') else 'Unknown'
             test_samples = len(test_loader.dataset) if hasattr(test_loader.dataset, '__len__') else 'Unknown'
-            logging.info("Dataloaders created successfully:")
-            logging.info(f"\nTrain: {len(train_loader)} batches, {train_samples} samples\nVal: {len(val_loader)} batches, {val_samples} samples\nTest: {len(test_loader)} batches, {test_samples} samples")
-            logging.info(f"Batch size: {config['training']['batch_size']}")
-        
+            logger.info(f"✅ Dataloaders created successfully | Train: {len(train_loader)} batches, {train_samples} samples | Val: {len(val_loader)} batches, {val_samples} samples | Test: {len(test_loader)} batches, {test_samples} samples")
+
         # Create trainer (no checkpoint loading needed - weights loaded during model creation)
         trainer = Trainer(
             model=model,
@@ -241,18 +235,11 @@ def main():
             world_size=world_size,
         )      
         
-        # Start training
-        if local_rank == 0:
-            logging.info("Starting training...")
-        
         trainer.train(config['training']['max_epochs'])
-        
-        if local_rank == 0:
-            logging.info("Training completed successfully!")
             
     except Exception as e:
         if local_rank == 0:
-            logging.error(f"Training failed: {e}", exc_info=True)
+            logger.error(f"Job failed: {e}", exc_info=True)
         raise
     finally:
         # Cleanup Hydra (like the base model does)

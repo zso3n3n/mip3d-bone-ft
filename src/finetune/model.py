@@ -41,8 +41,6 @@ class MedImageParse3DFinetune(nn.Module):
         # Apply component freezing
         self._freeze_components_()
         
-        # Log architecture
-        self._log_architecture()
     
     def _build_and_load_base_model(self, checkpoint_path: str):
         """Build the base model from config and load pretrained weights."""
@@ -173,23 +171,6 @@ class MedImageParse3DFinetune(nn.Module):
             
         logging.info(f"Frozen {frozen_params:,} / {total_params:,} parameters ({frozen_params/total_params*100:.1f}%)")
     
-    def _log_architecture(self):
-        """Log model architecture information."""
-        total_params = sum(p.numel() for p in self.parameters())
-        trainable_params = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        
-        logging.info("="*80)
-        logging.info("MODEL ARCHITECTURE SUMMARY")
-        logging.info("="*80)
-        logging.info(f"Total parameters: {total_params:,}")
-        logging.info(f"Trainable parameters: {trainable_params:,}")
-        logging.info(f"Frozen parameters: {total_params - trainable_params:,}")
-        logging.info(f"Trainable ratio: {trainable_params/total_params*100:.1f}%")
-        logging.info(f"Number of bone classes: {self.num_bone_classes}")
-        logging.info(f"Mask dimension: {self.mask_dim}")
-        logging.info(f"Frozen components: {self.freeze_components}")
-        logging.info("="*80)
-    
     def get_component_parameters(self):
         """Get parameters grouped by component for optimizer setup."""
         component_params = {}
@@ -303,6 +284,13 @@ class MedImageParse3DFinetune(nn.Module):
             if pred_gmasks is not None:
                 predictions["pred_gmasks"] = pred_gmasks.mean(dim=1, keepdim=True)
         
+        pred_gmasks = predictions.get("pred_gmasks")
+        if pred_gmasks is not None and pred_gmasks.shape[-2:] != image.shape[-2:]:
+            # Upsample to match input image spatial size
+            predictions["pred_gmasks"] = F.interpolate(
+                pred_gmasks, size=image.shape[-2:], mode="bilinear", align_corners=False
+            )
+            
         # Generate auxiliary predictions
         # Use global average pooling on mask features for auxiliary heads
         if mask_features.dim() == 4:  # [B, C, H, W]

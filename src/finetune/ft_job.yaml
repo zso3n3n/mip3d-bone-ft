@@ -30,31 +30,33 @@ command: >
   --checkpoint ${{inputs.checkpoint}}
   --output_dir ${{outputs.output_dir}}
 
-environment_variables:
-  # DDP-optimized environment variables for A100 80GB
+environment_variables: # change as needed, currently setup for ND96isr_H100_v5
   NCCL_DEBUG: "WARN"
-  NCCL_IB_DISABLE: "1"          # hard-disable IB
+  NCCL_IB_DISABLE: "0"          # enable/disable IB
+  NCCL_NET_GDR_LEVEL: "2"
   NCCL_P2P_LEVEL: "SYS"
-  NCCL_SOCKET_IFNAME: "^lo,docker,virbr,vmnet,veth"  # avoid virtual ifs
-  NCCL_NSOCKS_PERTHREAD: "4"
-  NCCL_SOCKET_NTHREADS: "4"
+  NCCL_SOCKET_IFNAME: "eth0"
+  NCCL_NSOCKS_PERTHREAD: "8"
+  NCCL_SOCKET_NTHREADS: "8"
+  NCCL_COLLNET_ENABLE: "1"
+  NCCL_MIN_NCHANNELS: "8"
   PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:512,expandable_segments:False"
   CUDA_LAUNCH_BLOCKING: "0"
   TOKENIZERS_PARALLELISM: "false"
-
-  OMP_NUM_THREADS: "16"
-  MKL_NUM_THREADS: "16"
-  
-  PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:512,expandable_segments:True"
-  CUDA_LAUNCH_BLOCKING: "0"
+  CUDA_DEVICE_MAX_CONNECTIONS: "8"
+  OMP_NUM_THREADS: "8"
+  MKL_NUM_THREADS: "8"
+  MLFLOW_TRACKING_LOG_LEVEL: "WARN"
+  TORCH_AUTOCAST_GPU_DTYPE: "bfloat16"
 
 compute: dynamic
 environment: azureml:medimageparse3d-finetune@latest
 
-resources:
+resources: # change as needed
   instance_count: 2
-  instance_type: Standard_NC96ads_A100_v4
+  instance_type: Standard_ND96isr_H100_v5
+  shm_size: 128g
 
-distribution:
+distribution:     
   type: pytorch
-  process_count_per_instance: 4
+  process_count_per_instance: 8 # change as needed

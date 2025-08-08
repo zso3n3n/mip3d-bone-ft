@@ -7,282 +7,237 @@ Displays axial, sagittal, and coronal slices with interactive navigation.
 """
 
 import argparse
-import sys
 import pathlib
+
+import matplotlib.pyplot as plt
 import nibabel as nib
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.widgets import Slider, RadioButtons
-import glob
-import os
+from matplotlib.widgets import RadioButtons, Slider
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Helper class
+# ────────────────────────────────────────────────────────────────────────────────
 
 
 class NIfTIViewer:
-    def __init__(self, subject_dir):
-        """Initialize the NIfTI viewer with a subject directory path."""
+    """Interactive viewer for a single CT/MR volume with GT & prediction masks."""
+
+    # --------------------------------------------------------------------- init
+    def __init__(self, subject_dir: str):
         self.subject_dir = pathlib.Path(subject_dir)
-        if not self.subject_dir.exists():
-            raise FileNotFoundError(f"Directory not found: {self.subject_dir}")
-        
-        # Find the base image file
-        self.image_path = self.subject_dir / "image.nii.gz"
-        if not self.image_path.exists():
-            raise FileNotFoundError(f"Base image not found: {self.image_path}")
-        
-        # Find all mask files
-        self.mask_paths = list(self.subject_dir.glob("*_mask.nii.gz"))
-        if not self.mask_paths:
-            raise FileNotFoundError(f"No mask files found in: {self.subject_dir}")
-        
-        # Sort mask paths for consistent ordering
-        self.mask_paths.sort()
-        
-        # Load the base image
-        print(f"Loading base image: {self.image_path}")
-        self.image_nifti = nib.load(self.image_path)
-        self.image_data = self.image_nifti.get_fdata()
-        
-        # Get data properties
-        self.shape = self.image_data.shape
-        print(f"Image shape: {self.shape}")
-        print(f"Image affine:\n{self.image_nifti.affine}")
-        print(f"Data type: {self.image_data.dtype}")
-        print(f"Data range: [{self.image_data.min():.2f}, {self.image_data.max():.2f}]")
-        
-        # Load all masks
-        self.masks = {}
-        self.mask_names = ["None"]  # Option to show no mask
-        
-        for mask_path in self.mask_paths:
-            mask_name = mask_path.stem.replace("_mask", "").replace(".nii", "")
-            print(f"Loading mask: {mask_name}")
-            mask_nifti = nib.load(mask_path)
-            mask_data = mask_nifti.get_fdata()
-            
-            # Ensure mask has same shape as image
-            if mask_data.shape != self.image_data.shape:
-                print(f"Warning: Mask {mask_name} shape {mask_data.shape} doesn't match image shape {self.image_data.shape}")
-            
-            self.masks[mask_name] = mask_data
-            self.mask_names.append(mask_name)
-        
-        print(f"Available masks: {self.mask_names[1:]}")  # Skip "None"
-        
-        # Initialize slice indices
-        self.current_axial = self.shape[2] // 2
-        self.current_sagittal = self.shape[0] // 2
-        self.current_coronal = self.shape[1] // 2
-        
-        # Initialize selected mask
+        if not self.subject_dir.is_dir():
+            raise FileNotFoundError(self.subject_dir)
+
+        # ---------- load base volume
+        self.image_nifti = nib.load(self.subject_dir / "image.nii.gz")
+        self.image = self.image_nifti.get_fdata()
+        self.shape = self.image.shape  # (H, W, D)
+
+        # ---------- load masks
+        self.masks: dict[str, np.ndarray] = {}
+        self.pred_masks: dict[str, np.ndarray] = {}
+        for p in self.subject_dir.glob("*_mask.nii.gz"):
+            if p.name.endswith("_pred_mask.nii.gz"):
+                name = p.stem.replace("_pred_mask", "")
+                self.pred_masks[name] = nib.load(p).get_fdata()
+            else:
+                name = p.stem.replace("_mask", "")
+                self.masks[name] = nib.load(p).get_fdata()
+
+        # ---------- ui state
+        self.bones = ["None"] + sorted({*self.masks, *self.pred_masks})
         self.selected_mask = "None"
-        
-        # Setup the plot
-        self.setup_plot()
-    
-    def setup_plot(self):
-        """Setup the matplotlib figure and axes."""
-        self.fig = plt.figure(figsize=(18, 12))
-        self.fig.suptitle(f'NIfTI Viewer: {self.subject_dir.name}', fontsize=16)
-        
-        # Create subplots for the three views
-        self.ax_axial = plt.subplot(2, 4, 1)
-        self.ax_sagittal = plt.subplot(2, 4, 2)
-        self.ax_coronal = plt.subplot(2, 4, 3)
-        
-        # Create sliders
-        ax_slider_axial = plt.subplot(2, 4, 5)
-        ax_slider_sagittal = plt.subplot(2, 4, 6)
-        ax_slider_coronal = plt.subplot(2, 4, 7)
-        
-        # Create radio buttons for mask selection
-        ax_radio = plt.subplot(2, 4, 4)
-        ax_radio.set_title('Select Mask Overlay')
-        self.radio_buttons = RadioButtons(ax_radio, self.mask_names, active=0)
-        self.radio_buttons.on_clicked(self.select_mask)
-        
-        # Increase font size of radio button labels
-        for label in self.radio_buttons.labels:
-            label.set_fontsize(16)
-        
-        self.slider_axial = Slider(
-            ax_slider_axial, 'Axial', 0, self.shape[2] - 1, 
-            valinit=self.current_axial, valfmt='%d'
+        self.display_mode = "GT Only"
+        self.z = min(self.shape[2] // 2, self.shape[2] - 1)
+        self.x = min(self.shape[0] // 2, self.shape[0] - 1)
+        self.y = min(self.shape[1] // 2, self.shape[1] - 1)
+        self._tick_artists = {"axial": [], "sagittal": [], "coronal": []}
+        # ---------- build figure
+        self._setup_plot()
+        self._draw()
+        self._draw_slice_markers()
+
+    # ---------------------------------------------------------------- private
+    def _setup_plot(self):
+        self.fig = plt.figure(figsize=(16, 10))
+        self.ax_axial = self.fig.add_subplot(2, 4, 1)
+        self.ax_sag = self.fig.add_subplot(2, 4, 2)
+        self.ax_cor = self.fig.add_subplot(2, 4, 3)
+
+        # bone selector
+        ax_radio_bone = self.fig.add_subplot(2, 4, 4)
+        ax_radio_bone.set_title("Bone")
+        self.radio_bone = RadioButtons(ax_radio_bone, self.bones, active=0)
+        self.radio_bone.on_clicked(self._on_select_mask)
+
+        # sliders
+        ax_sl_ax = self.fig.add_subplot(2, 4, 5)
+        ax_sl_sag = self.fig.add_subplot(2, 4, 6)
+        ax_sl_cor = self.fig.add_subplot(2, 4, 7)
+        self.sl_ax = Slider(ax_sl_ax, "Axial", 0, self.shape[2] - 1, valinit=self.z, valfmt="%d")
+        self.sl_sag = Slider(ax_sl_sag, "Sag", 0, self.shape[0] - 1, valinit=self.x, valfmt="%d")
+        self.sl_cor = Slider(ax_sl_cor, "Cor", 0, self.shape[1] - 1, valinit=self.y, valfmt="%d")
+        self.sl_ax.on_changed(lambda v: self._update_slice("axial", int(v)))
+        self.sl_sag.on_changed(lambda v: self._update_slice("sag", int(v)))
+        self.sl_cor.on_changed(lambda v: self._update_slice("cor", int(v)))
+
+        # display mode
+        ax_radio_mode = self.fig.add_subplot(2, 4, 8)
+        ax_radio_mode.set_title("Mode")
+        self.radio_mode = RadioButtons(ax_radio_mode, ["GT Only", "Pred Only", "Both"], active=0)
+        self.radio_mode.on_clicked(self._on_select_mode)
+
+        # interactions
+        self.fig.canvas.mpl_connect("scroll_event", self._on_scroll)
+        self.fig.canvas.mpl_connect("key_press_event", self._on_key)
+
+    # ---------------------------------------------------------------- plotting
+    def _overlay_mask(self, mask: np.ndarray, axis, plane: int, idx: int, **kwargs):
+        if plane == 2:  # axial / z
+            sl = mask[:, :, idx]
+        elif plane == 0:  # sagittal / x
+            sl = mask[idx, :, :].T
+        else:  # coronal / y
+            sl = mask[:, idx, :]
+        axis.imshow(sl, alpha=kwargs.get("alpha", 0.3), cmap=kwargs.get("cmap", "Reds"))
+
+    def _draw(self):
+        self.ax_axial.clear(); self.ax_sag.clear(); self.ax_cor.clear()
+        self.ax_axial.imshow(self.image[:, :, self.z], cmap="gray"); self.ax_axial.set_title(f"Axial z={self.z}")
+        self.ax_sag.imshow(self.image[self.x, :, :].T, cmap="gray"); self.ax_sag.set_title(f"Sagittal x={self.x}")
+        self.ax_cor.imshow(self.image[:, self.y, :], cmap="gray"); self.ax_cor.set_title(f"Coronal y={self.y}")
+
+        if self.selected_mask != "None":
+            if self.display_mode in ("GT Only", "Both") and self.selected_mask in self.masks:
+                m = self.masks[self.selected_mask]
+                self._overlay_mask(m, self.ax_axial, 2, self.z, cmap="Purples", alpha=0.4)
+                self._overlay_mask(m, self.ax_sag, 0, self.x, cmap="Purples", alpha=0.4)
+                self._overlay_mask(m, self.ax_cor, 1, self.y, cmap="Purples", alpha=0.4)
+            if self.display_mode in ("Pred Only", "Both") and self.selected_mask in self.pred_masks:
+                m = self.pred_masks[self.selected_mask]
+                self._overlay_mask(m, self.ax_axial, 2, self.z, cmap="Reds", alpha=0.4)
+                self._overlay_mask(m, self.ax_sag, 0, self.x, cmap="Reds", alpha=0.4)
+                self._overlay_mask(m, self.ax_cor, 1, self.y, cmap="Reds", alpha=0.4)
+        self.fig.canvas.draw_idle()
+
+    # ---------------------------------------------------------------- markers
+    def _mask_presence(self, m: np.ndarray):
+        return (
+            np.where(m.any(axis=(0, 1)))[0],
+            np.where(m.any(axis=(1, 2)))[0],
+            np.where(m.any(axis=(0, 2)))[0],
         )
-        self.slider_sagittal = Slider(
-            ax_slider_sagittal, 'Sagittal', 0, self.shape[0] - 1, 
-            valinit=self.current_sagittal, valfmt='%d'
-        )
-        self.slider_coronal = Slider(
-            ax_slider_coronal, 'Coronal', 0, self.shape[1] - 1, 
-            valinit=self.current_coronal, valfmt='%d'
-        )
-        
-        # Connect slider events
-        self.slider_axial.on_changed(self.update_axial)
-        self.slider_sagittal.on_changed(self.update_sagittal)
-        self.slider_coronal.on_changed(self.update_coronal)
-        
-        # Initial display
-        self.update_display()
-        
-        plt.tight_layout()
-    
-    def select_mask(self, mask_name):
-        """Handle mask selection from radio buttons."""
-        self.selected_mask = mask_name
-        self.update_display()
-    
-    def update_axial(self, val):
-        """Update axial slice."""
-        self.current_axial = int(self.slider_axial.val)
-        self.update_display()
-    
-    def update_sagittal(self, val):
-        """Update sagittal slice."""
-        self.current_sagittal = int(self.slider_sagittal.val)
-        self.update_display()
-    
-    def update_coronal(self, val):
-        """Update coronal slice."""
-        self.current_coronal = int(self.slider_coronal.val)
-        self.update_display()
-    
-    def update_display(self):
-        """Update all three slice views."""
-        # Clear axes
-        self.ax_axial.clear()
-        self.ax_sagittal.clear()
-        self.ax_coronal.clear()
-        
-        # Get image slices
-        axial_slice = self.image_data[:, :, self.current_axial]
-        sagittal_slice = self.image_data[self.current_sagittal, :, :]
-        coronal_slice = self.image_data[:, self.current_coronal, :]
-        
-        # Display base image slices
-        self.ax_axial.imshow(axial_slice.T, cmap='gray', origin='lower')
-        self.ax_sagittal.imshow(sagittal_slice.T, cmap='gray', origin='lower')
-        self.ax_coronal.imshow(coronal_slice.T, cmap='gray', origin='lower')
-        
-        # Overlay mask if selected
-        if self.selected_mask != "None" and self.selected_mask in self.masks:
-            mask_data = self.masks[self.selected_mask]
-            
-            # Get mask slices
-            mask_axial = mask_data[:, :, self.current_axial]
-            mask_sagittal = mask_data[self.current_sagittal, :, :]
-            mask_coronal = mask_data[:, self.current_coronal, :]
-            
-            # Create masked arrays (only show non-zero mask values)
-            mask_axial_display = np.ma.masked_where(mask_axial == 0, mask_axial)
-            mask_sagittal_display = np.ma.masked_where(mask_sagittal == 0, mask_sagittal)
-            mask_coronal_display = np.ma.masked_where(mask_coronal == 0, mask_coronal)
-            
-            # Overlay masks with transparency
-            self.ax_axial.imshow(mask_axial_display.T, cmap='plasma', origin='lower', alpha=0.6)
-            self.ax_sagittal.imshow(mask_sagittal_display.T, cmap='plasma', origin='lower', alpha=0.6)
-            self.ax_coronal.imshow(mask_coronal_display.T, cmap='plasma', origin='lower', alpha=0.6)
-        
-        # Set titles with mask information
-        mask_info = f" + {self.selected_mask}" if self.selected_mask != "None" else ""
-        self.ax_axial.set_title(f'Axial (slice {self.current_axial}/{self.shape[2]-1}){mask_info}')
-        self.ax_axial.set_xlabel('X')
-        self.ax_axial.set_ylabel('Y')
-        
-        self.ax_sagittal.set_title(f'Sagittal (slice {self.current_sagittal}/{self.shape[0]-1}){mask_info}')
-        self.ax_sagittal.set_xlabel('Y')
-        self.ax_sagittal.set_ylabel('Z')
-        
-        self.ax_coronal.set_title(f'Coronal (slice {self.current_coronal}/{self.shape[1]-1}){mask_info}')
-        self.ax_coronal.set_xlabel('X')
-        self.ax_coronal.set_ylabel('Z')
-        
-        # Add crosshairs
-        self.ax_axial.axhline(y=self.current_coronal, color='red', linewidth=0.5, alpha=0.7)
-        self.ax_axial.axvline(x=self.current_sagittal, color='green', linewidth=0.5, alpha=0.7)
-        
-        self.ax_sagittal.axhline(y=self.current_axial, color='blue', linewidth=0.5, alpha=0.7)
-        self.ax_sagittal.axvline(x=self.current_coronal, color='red', linewidth=0.5, alpha=0.7)
-        
-        self.ax_coronal.axhline(y=self.current_axial, color='blue', linewidth=0.5, alpha=0.7)
-        self.ax_coronal.axvline(x=self.current_sagittal, color='green', linewidth=0.5, alpha=0.7)
-        
-        self.fig.canvas.draw()
-    
+
+    def _draw_slice_markers(self):
+        # remove previous ticks
+        for lst in self._tick_artists.values():
+            for art in lst:
+                art.remove()
+        for k in self._tick_artists:
+            self._tick_artists[k] = []
+
+        if self.selected_mask == "None":
+            self.fig.canvas.draw_idle(); return
+
+        color = None
+        if self.display_mode == "GT Only" and self.selected_mask in self.masks:
+            idxs = self._mask_presence(self.masks[self.selected_mask]); color = "purple"
+        elif self.display_mode == "Pred Only" and self.selected_mask in self.pred_masks:
+            idxs = self._mask_presence(self.pred_masks[self.selected_mask]); color = "red"
+        else:
+            idxs = ([], [], [])
+        for z in idxs[0]:
+            self._tick_artists["axial"].append(self.sl_ax.ax.axvline(z, 0.1, 0.9, color=color, lw=1))
+        for x in idxs[1]:
+            self._tick_artists["sagittal"].append(self.sl_sag.ax.axvline(x, 0.1, 0.9, color=color, lw=1))
+        for y in idxs[2]:
+            self._tick_artists["coronal"].append(self.sl_cor.ax.axvline(y, 0.1, 0.9, color=color, lw=1))
+        self.fig.canvas.draw_idle()
+
+    # ---------------------------------------------------------------- callbacks
+    def _on_select_mask(self, label):
+        self.selected_mask = label
+        self._draw_slice_markers(); self._draw()
+
+    def _on_select_mode(self, label):
+        self.display_mode = label
+        self._draw_slice_markers(); self._draw()
+
+    def _update_slice(self, which: str, val: int):
+        if which == "axial":
+            self.z = int(np.clip(val, 0, self.shape[2] - 1))
+        elif which == "sag":
+            self.x = int(np.clip(val, 0, self.shape[0] - 1))
+        else:
+            self.y = int(np.clip(val, 0, self.shape[1] - 1))
+        self._draw()
+
+    # scroll wheel
+    def _on_scroll(self, event):
+        delta = 1 if event.button == "up" else -1
+        if event.inaxes == self.sl_ax.ax:
+            self.sl_ax.set_val(np.clip(self.z + delta, 0, self.shape[2] - 1))
+        elif event.inaxes == self.sl_sag.ax:
+            self.sl_sag.set_val(np.clip(self.x + delta, 0, self.shape[0] - 1))
+        elif event.inaxes == self.sl_cor.ax:
+            self.sl_cor.set_val(np.clip(self.y + delta, 0, self.shape[1] - 1))
+
+    # arrow keys
+    def _on_key(self, event):
+        if event.key == "left":
+            self.sl_ax.set_val(max(0, self.z - 1))
+        elif event.key == "right":
+            self.sl_ax.set_val(min(self.shape[2] - 1, self.z + 1))
+        elif event.key == "up":
+            self.sl_sag.set_val(min(self.shape[0] - 1, self.x + 1))
+        elif event.key == "down":
+            self.sl_sag.set_val(max(0, self.x - 1))
+        elif event.key == "shift+left":
+            self.sl_cor.set_val(max(0, self.y - 1))
+        elif event.key == "shift+right":
+            self.sl_cor.set_val(min(self.shape[1] - 1, self.y + 1))
+
+    # ---------------------------------------------------------------- public
     def show(self):
-        """Display the viewer."""
+        """Block until the viewer window is closed."""
         plt.show()
+
+    def print_summary(self):
+        print(f"🧠 Image shape: {self.shape} | voxel dtype: {self.image.dtype}")
+        print(f"├── GT masks: {len(self.masks)}")
+        for k, m in self.masks.items():
+            print(f"│   ├─ {k:20s}  Nonzero voxels={int(m.sum()):8,d}, None-zero slices={np.count_nonzero(m.any(axis=(0,1)))}; total voxels={m.size}, total slices={m.shape[2]}")
+        print(f"└── Predicted masks: {len(self.pred_masks)}")
+        for k, m in self.pred_masks.items():
+            print(f"    ├─ {k:20s}  Nonzero voxels={int(m.sum()):8,d}, Non-zero slices={np.count_nonzero(m.any(axis=(0,1)))}; total voxels={m.size}, total slices={m.shape[2]}")
+
 
 
 def main():
-    parser = argparse.ArgumentParser(description='View NIfTI (.nii.gz) files with mask overlays')
-    parser.add_argument('subject_dir', type=str, help='Path to the subject directory containing image.nii.gz and mask files')
-    parser.add_argument('--info-only', action='store_true', 
-                       help='Only display file information without opening viewer')
-    
+    parser = argparse.ArgumentParser(description="Tri-planar NIfTI viewer with GT & prediction overlay")
+    parser.add_argument("subject_dir", type=str, help="Relative or absolute path to the subject directory")
+    parser.add_argument("--info", action="store_true", help="Print mask info and exit (no GUI)")
+
     args = parser.parse_args()
-    
-    try:
-        subject_dir = pathlib.Path(args.subject_dir)
-        
-        if not subject_dir.exists():
-            print(f"Error: Directory not found: {subject_dir}")
-            sys.exit(1)
-        
-        if not subject_dir.is_dir():
-            print(f"Error: Path is not a directory: {subject_dir}")
-            sys.exit(1)
-        
-        image_path = subject_dir / "image.nii.gz"
-        if not image_path.exists():
-            print(f"Error: Base image not found: {image_path}")
-            sys.exit(1)
-        
-        if args.info_only:
-            # Just display file info
-            print(f"Loading subject directory: {subject_dir}")
-            print(f"Base image: {image_path}")
-            
-            # Load base image
-            nifti_img = nib.load(image_path)
-            data = nifti_img.get_fdata()
-            
-            print(f"\nBase Image Information:")
-            print(f"Shape: {data.shape}")
-            print(f"Data type: {data.dtype}")
-            print(f"Data range: [{data.min():.2f}, {data.max():.2f}]")
-            print(f"Affine matrix:\n{nifti_img.affine}")
-            print(f"Header:\n{nifti_img.header}")
-            
-            # Find and display mask info
-            mask_paths = list(subject_dir.glob("*_mask.nii.gz"))
-            if mask_paths:
-                print(f"\nAvailable masks:")
-                for mask_path in sorted(mask_paths):
-                    mask_name = mask_path.stem.replace("_mask", "").replace(".nii", "")
-                    mask_img = nib.load(mask_path)
-                    mask_data = mask_img.get_fdata()
-                    print(f"  - {mask_name}: shape {mask_data.shape}, range [{mask_data.min():.2f}, {mask_data.max():.2f}]")
-            else:
-                print("\nNo mask files found.")
-        else:
-            # Open the interactive viewer
-            viewer = NIfTIViewer(args.subject_dir)
-            viewer.show()
-            
-    except Exception as e:
-        print(f"Error: {e}")
-        sys.exit(1)
+
+    viewer = NIfTIViewer(args.subject_dir)
+    viewer.print_summary()
+
+    if args.info:
+        return
+
+    viewer.show()
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover
     main()
+
 
 """
 USAGE:
 
 Example:
-python scripts/view_nii.py data/tmp_viewer/s0000
-python scripts/view_nii.py data/tmp_viewer/s0000 --info-only
+python scripts/view_nii.py <relative path>
+python scripts/view_nii.py <relative path> --info-only
 
 """
