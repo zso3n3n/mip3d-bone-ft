@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "resourceGroupName": {
+      "value": "rg-mip3d-bone-ft-dev"
+    },
+    "location": {
+      "value": "southafricanorth"
+    },
+    "namePrefix": {
+      "value": "mip3d"
+    },
+    "tags": {
+      "value": {
+        "workload": "mip3d-bone-ft",
+        "environment": "dev",
+        "managedBy": "bicep"
+      }
+    }
+  }
+}

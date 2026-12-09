@@ -1,0 +1,93 @@
+FROM mambaorg/micromamba:1.5.8@sha256:475730daef12ff9c0733e70092aeeefdf4c373a584c952dac3f7bdb739601990 AS micromamba
+
+FROM nvidia/cuda:12.1.1-cudnn8-devel-ubuntu22.04@sha256:21196d81f56b48dbee70494d5f10322e1a77cc47ffe202a3bf68eab81533c20f
+
+LABEL org.opencontainers.image.title="mip3d-bone-training" \
+      org.opencontainers.image.description="CUDA/NCCL training image for MedImageParse3D fine-tuning" \
+      org.opencontainers.image.licenses="non-commercial"
+
+ARG DEBIAN_FRONTEND=noninteractive
+ENV MAMBA_ROOT_PREFIX=/opt/micromamba \
+    PATH=/opt/venv/bin:/usr/local/cuda/bin:${PATH} \
+    LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:${LD_LIBRARY_PATH} \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    UV_NO_CACHE=1
+
+COPY --from=micromamba /bin/micromamba /usr/local/bin/micromamba
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      git \
+      ibverbs-providers \
+      libibverbs1 \
+      libnuma1 \
+      librdmacm1 \
+      ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN micromamba create --yes --prefix /opt/venv \
+      --override-channels \
+      --channel pytorch \
+      --channel nvidia \
+      --channel conda-forge \
+      --channel defaults \
+      python=3.9 \
+      pytorch=2.1.0 \
+      torchvision=0.16.0 \
+      torchaudio=2.1.0 \
+      pytorch-cuda=12.1 \
+      nccl \
+      numpy=1.26.4 \
+      pillow=9.4.0 \
+      'libtiff=4.4.*' \
+      pyyaml=6.0.1 \
+      cython=3.0.2 \
+      scikit-image=0.21.0 \
+      scipy=1.11.1 \
+      cxx-compiler \
+      matplotlib=3.7.0 \
+      git \
+      pip \
+      uv=0.4.30 \
+    && micromamba clean --all --yes
+
+RUN /opt/venv/bin/uv pip install --python /opt/venv/bin/python \
+      azure-identity==1.16.0 \
+      mlflow==2.9.2 \
+      json_tricks==3.17.3 \
+      yacs==0.1.8 \
+      timm==0.4.12 \
+      einops==0.7.0 \
+      fvcore==0.1.5.post20221221 \
+      transformers==4.34.0 \
+      sentencepiece==0.1.99 \
+      ftfy==6.1.1 \
+      regex==2023.10.3 \
+      diffdist==0.1 \
+      accelerate==0.23.0 \
+      nibabel==5.3.2 \
+      hydra-core==1.3.2 \
+      tqdm==4.66.0 \
+      safetensors==0.4.1 \
+      protobuf==3.20.3 \
+      pytz==2023.3 \
+    && MAX_JOBS=4 TORCH_CUDA_ARCH_LIST="7.0 7.5 8.0 8.6 8.9 9.0" \
+      FORCE_CUDA=1 \
+      /opt/venv/bin/uv pip install --python /opt/venv/bin/python --no-build-isolation \
+      "git+https://github.com/MaureenZOU/detectron2-xyz.git@42121d75e10d9f858f3a91b6a39f5722c02868f0"
+
+COPY --chown=10001:10001 src/finetune/ /app/
+COPY --chown=10001:10001 --chmod=0755 docker/entrypoint-training.sh /usr/local/bin/training-entrypoint
+
+RUN mkdir -p /data /checkpoints /output \
+    && chown -R 10001:10001 /data /checkpoints /output /app /opt/venv
+
+WORKDIR /app
+USER 10001:10001
+
+ENTRYPOINT ["/usr/local/bin/training-entrypoint"]
+CMD ["--help"]

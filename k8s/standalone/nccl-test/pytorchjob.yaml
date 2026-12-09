@@ -1,0 +1,114 @@
+apiVersion: kubeflow.org/v1
+kind: PyTorchJob
+metadata:
+  name: nccl-all-reduce-test
+  namespace: mip3d-bone-ft
+  labels:
+    app.kubernetes.io/name: nccl-all-reduce-test
+    app.kubernetes.io/component: platform-test
+    app.kubernetes.io/part-of: mip3d-bone-ft
+    kueue.x-k8s.io/queue-name: mip3d-training
+spec:
+  runPolicy:
+    suspend: true
+    backoffLimit: 1
+    cleanPodPolicy: Running
+  pytorchReplicaSpecs:
+    Worker:
+      replicas: 2
+      restartPolicy: Never
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: nccl-all-reduce-test
+            app.kubernetes.io/component: platform-test
+            training-job: nccl-all-reduce-test
+        spec:
+          priorityClassName: mip3d-training-high
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          nodeSelector:
+            mip3d.io/gpu-placement: h100-training
+          tolerations:
+            - key: workload.azure.com/accelerator
+              operator: Equal
+              value: h100
+              effect: NoSchedule
+          topologySpreadConstraints:
+            - maxSkew: 1
+              minDomains: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: DoNotSchedule
+              labelSelector:
+                matchLabels:
+                  training-job: nccl-all-reduce-test
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: nccl-test
+              image: example.invalid/pytorch/pytorch:REPLACE
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/sh
+                - -ec
+              args:
+                - |
+                  python -c '
+                  import os
+                  import torch
+                  import torch.distributed as dist
+                  dist.init_process_group(
+                      backend="nccl",
+                      init_method="env://",
+                      rank=int(os.environ["RANK"]),
+                      world_size=int(os.environ["WORLD_SIZE"]),
+                  )
+                  value = torch.tensor(float(int(os.environ["RANK"]) + 1), device="cuda")
+                  dist.all_reduce(value)
+                  expected = sum(range(1, int(os.environ["WORLD_SIZE"]) + 1))
+                  assert value.item() == expected, (value.item(), expected)
+                  print(f"rank {dist.get_rank()}: NCCL all-reduce passed", flush=True)
+                  dist.destroy_process_group()
+                  '
+              env:
+                - name: NCCL_DEBUG
+                  value: INFO
+                - name: NCCL_IB_DISABLE
+                  value: "1"
+                - name: NCCL_SOCKET_IFNAME
+                  value: eth0
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: 32Gi
+                  nvidia.com/gpu: "1"
+                  ephemeral-storage: 10Gi
+                limits:
+                  cpu: "8"
+                  memory: 64Gi
+                  nvidia.com/gpu: "1"
+                  ephemeral-storage: 50Gi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: dshm
+                  mountPath: /dev/shm
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 8Gi
+            - name: tmp
+              emptyDir:
+                sizeLimit: 2Gi

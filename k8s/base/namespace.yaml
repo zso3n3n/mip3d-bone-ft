@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mip3d-bone-ft
+  labels:
+    app.kubernetes.io/name: mip3d-bone-ft
+    app.kubernetes.io/part-of: mip3d-bone-ft
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

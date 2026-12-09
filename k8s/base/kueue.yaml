@@ -1,0 +1,90 @@
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: h100-gpu
+spec:
+  nodeLabels:
+    mip3d.io/gpu-placement: h100-training
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: general-cpu
+spec:
+  nodeLabels:
+    mip3d.io/compute-class: cpu
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: mip3d-h100
+spec:
+  namespaceSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: mip3d-bone-ft
+  queueingStrategy: BestEffortFIFO
+  flavorFungibility:
+    whenCanBorrow: Borrow
+    whenCanPreempt: Preempt
+  preemption:
+    reclaimWithinCohort: LowerPriority
+    withinClusterQueue: LowerPriority
+  resourceGroups:
+    - coveredResources:
+        - nvidia.com/gpu
+        - cpu
+        - memory
+        - ephemeral-storage
+      flavors:
+        - name: h100-gpu
+          resources:
+            - name: nvidia.com/gpu
+              nominalQuota: "8"
+            - name: cpu
+              nominalQuota: "128"
+            - name: memory
+              nominalQuota: 1Ti
+            - name: ephemeral-storage
+              nominalQuota: 1Ti
+  stopPolicy: None
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: mip3d-cpu
+spec:
+  namespaceSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: mip3d-bone-ft
+  queueingStrategy: BestEffortFIFO
+  resourceGroups:
+    - coveredResources:
+        - cpu
+        - memory
+        - ephemeral-storage
+      flavors:
+        - name: general-cpu
+          resources:
+            - name: cpu
+              nominalQuota: "128"
+            - name: memory
+              nominalQuota: 1Ti
+            - name: ephemeral-storage
+              nominalQuota: 2Ti
+  stopPolicy: None
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: mip3d-training
+  namespace: mip3d-bone-ft
+spec:
+  clusterQueue: mip3d-h100
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: mip3d-preprocess
+  namespace: mip3d-bone-ft
+spec:
+  clusterQueue: mip3d-cpu

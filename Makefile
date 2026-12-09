@@ -4,30 +4,59 @@ download-data:
 	@echo "Downloading training data from Total Segmentator"
 	./scripts/download_data.sh
 
-upload-data:
-	@echo "Uploading training data as an AzureML data asset..."
-	./scripts/upload_data_to_aml.sh
+.PHONY: aks-bicep-whatif aks-bicep-deploy aks-acr-build aks-storage-upload \
+	aks-storage-upload-data aks-storage-upload-model \
+	aks-preprocess-submit aks-preprocess-wait aks-preprocess-logs aks-preprocess-cancel \
+	aks-pytorchjob-submit aks-pytorchjob-status aks-pytorchjob-logs aks-pytorchjob-cancel \
+	aks-render-preprocess-manifest aks-render-pytorchjob-manifest aks-artifact-download
 
-download-model:
-	@echo "Downloading pre-trained model from Azure"
-	./scripts/download_model.sh
+aks-bicep-whatif:
+	@./scripts/aks-bicep.sh what-if
 
-upload-model:
-	@echo "Uploading fine-tuned model to AzureML as a data asset..."
-	./scripts/upload_model_to_aml.sh
+aks-bicep-deploy:
+	@./scripts/aks-bicep.sh deploy
 
-preprocess:
-	@echo "Preprocessing data..."
-	./scripts/preprocess.sh
+aks-acr-build:
+	@./scripts/aks-acr-build.sh
 
-finetune:
-	@echo "Fine-tuning the model..."
-	./scripts/finetune.sh
+aks-storage-upload:
+	@./scripts/aks-storage.sh upload
 
-data-env:
-	@echo "Creating Data Environment in AzureML..."
-	./scripts/create_data_env.sh
+aks-storage-upload-data:
+	@./scripts/aks-storage.sh upload-data
 
-finetune-env:
-	@echo "Creating Finetune Environment in AzureML..."
-	./scripts/create_finetune_env.sh
+aks-storage-upload-model:
+	@./scripts/aks-storage.sh upload-model
+
+aks-artifact-download:
+	@./scripts/aks-storage.sh download
+
+aks-preprocess-submit:
+	@./scripts/aks-preprocess.sh submit $(AKS_JOB_NAME)
+
+aks-preprocess-wait:
+	@./scripts/aks-preprocess.sh wait $(AKS_JOB_NAME)
+
+aks-preprocess-logs:
+	@./scripts/aks-preprocess.sh logs $(AKS_JOB_NAME)
+
+aks-preprocess-cancel:
+	@./scripts/aks-preprocess.sh cancel $(AKS_JOB_NAME)
+
+aks-pytorchjob-submit:
+	@./scripts/aks-pytorchjob.sh submit $(AKS_PYTORCH_JOB_NAME)
+
+aks-pytorchjob-status:
+	@./scripts/aks-pytorchjob.sh status $(AKS_PYTORCH_JOB_NAME)
+
+aks-pytorchjob-logs:
+	@./scripts/aks-pytorchjob.sh logs $(AKS_PYTORCH_JOB_NAME)
+
+aks-pytorchjob-cancel:
+	@./scripts/aks-pytorchjob.sh cancel $(AKS_PYTORCH_JOB_NAME)
+
+aks-render-preprocess-manifest:
+	@./scripts/aks-render-manifest.sh preprocess
+
+aks-render-pytorchjob-manifest:
+	@./scripts/aks-render-manifest.sh pytorchjob

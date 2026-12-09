@@ -1,0 +1,46 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "resourceGroupName": {
+      "value": "zs-medical-ray-demo"
+    },
+    "createResourceGroup": {
+      "value": false
+    },
+    "location": {
+      "value": "southafricanorth"
+    },
+    "namePrefix": {
+      "value": "mip3d"
+    },
+    "kubernetesVersion": {
+      "value": ""
+    },
+    "gpuNodeCount": {
+      "value": 0
+    },
+    "gpuMinNodeCount": {
+      "value": 0
+    },
+    "gpuMaxNodeCount": {
+      "value": 4
+    },
+    "deployGpuNodePool": {
+      "value": true
+    },
+    "workloadNamespace": {
+      "value": "mip3d-bone-ft"
+    },
+    "workloadServiceAccount": {
+      "value": "mip3d-training"
+    },
+    "tags": {
+      "value": {
+        "workload": "mip3d-bone-ft",
+        "environment": "dev",
+        "managedBy": "bicep"
+      }
+    }
+  }
+}

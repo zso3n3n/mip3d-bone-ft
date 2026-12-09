@@ -1,0 +1,83 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mip3d-preprocess
+  namespace: mip3d-bone-ft
+  labels:
+    app.kubernetes.io/name: mip3d-preprocess
+    app.kubernetes.io/component: preprocessing
+    app.kubernetes.io/part-of: mip3d-bone-ft
+    kueue.x-k8s.io/queue-name: mip3d-preprocess
+spec:
+  suspend: true
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mip3d-preprocess
+        app.kubernetes.io/component: preprocessing
+        azure.workload.identity/use: "true"
+    spec:
+      serviceAccountName: mip3d-preprocess
+      priorityClassName: mip3d-preprocess
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      nodeSelector:
+        mip3d.io/compute-class: cpu
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: preprocess
+          image: example.invalid/mip3d/preprocess:REPLACE
+          imagePullPolicy: IfNotPresent
+          command:
+            - python
+          args:
+            - /workspace/src/data_prep/parallel_extract_ksh.py
+            - --zip
+            - /data/input/TotalSegmentator_v201.zip
+            - --out_dir
+            - /data/prepared/totalseg-ksh
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          resources:
+            requests:
+              cpu: "4"
+              memory: 32Gi
+              ephemeral-storage: 20Gi
+            limits:
+              cpu: "8"
+              memory: 48Gi
+              ephemeral-storage: 100Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: blob-raw
+              mountPath: /data/input
+              readOnly: true
+            - name: blob-prepared
+              mountPath: /data/prepared
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: blob-raw
+          persistentVolumeClaim:
+            claimName: mip3d-blob-raw
+            readOnly: true
+        - name: blob-prepared
+          persistentVolumeClaim:
+            claimName: mip3d-blob-prepared
+        - name: tmp
+          emptyDir:
+            sizeLimit: 4Gi

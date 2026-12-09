@@ -1,0 +1,11 @@
+.env
+.env.*
+**
+!src/
+!src/finetune/
+!src/finetune/**
+!docker/
+!docker/entrypoint-training.sh
+src/finetune/**/__pycache__/
+src/finetune/**/*.pyc
+src/finetune/**/*.so

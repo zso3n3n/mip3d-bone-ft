@@ -1,0 +1,26 @@
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: mip3d-training-high
+value: 100000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: Priority for GPU training and NCCL validation.
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: mip3d-preprocess
+value: 80000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: Priority for data preprocessing.
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: mip3d-platform
+value: 50000
+globalDefault: false
+preemptionPolicy: Never
+description: Priority for long-running platform services such as MLflow.
