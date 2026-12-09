@@ -1,0 +1,6 @@
+name: mip3d-bone-ft-local
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11.14
+  - uv=0.9.17
