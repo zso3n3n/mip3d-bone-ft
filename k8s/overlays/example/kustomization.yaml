@@ -1,0 +1,275 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+configMapGenerator:
+  - name: mip3d-deployment-values
+    namespace: mip3d-bone-ft
+    envs:
+      - values.env
+    options:
+      disableNameSuffixHash: true
+
+replacements:
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.WORKLOAD_IDENTITY_CLIENT_ID
+    targets:
+      - select:
+          kind: ServiceAccount
+          name: mip3d-preprocess
+        fieldPaths:
+          - metadata.annotations.[azure.workload.identity/client-id]
+      - select:
+          kind: ServiceAccount
+          name: mip3d-training
+        fieldPaths:
+          - metadata.annotations.[azure.workload.identity/client-id]
+      - select:
+          kind: ServiceAccount
+          name: mip3d-mlflow
+        fieldPaths:
+          - metadata.annotations.[azure.workload.identity/client-id]
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-raw
+        fieldPaths:
+          - spec.csi.volumeAttributes.clientID
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-prepared
+        fieldPaths:
+          - spec.csi.volumeAttributes.clientID
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-models
+        fieldPaths:
+          - spec.csi.volumeAttributes.clientID
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-runs
+        fieldPaths:
+          - spec.csi.volumeAttributes.clientID
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.CPU_COMPUTE_CLASS
+    targets:
+      - select:
+          kind: ResourceFlavor
+          name: general-cpu
+        fieldPaths:
+          - spec.nodeLabels.[mip3d.io/compute-class]
+      - select:
+          kind: Job
+          name: mip3d-preprocess
+        fieldPaths:
+          - spec.template.spec.nodeSelector.[mip3d.io/compute-class]
+      - select:
+          kind: Deployment
+          name: mlflow
+        fieldPaths:
+          - spec.template.spec.nodeSelector.[mip3d.io/compute-class]
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.TEST_MAX_EPOCHS
+    targets:
+      - select:
+          kind: PyTorchJob
+          name: mip3d-bone-finetune
+        fieldPaths:
+          - spec.pytorchReplicaSpecs.Worker.template.spec.containers.[name=pytorch].env.[name=MAX_EPOCHS].value
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.H100_PLACEMENT_POOL
+    targets:
+      - select:
+          kind: ResourceFlavor
+          name: h100-gpu
+        fieldPaths:
+          - spec.nodeLabels.[mip3d.io/gpu-placement]
+      - select:
+          kind: PyTorchJob
+          name: mip3d-bone-finetune
+        fieldPaths:
+          - spec.pytorchReplicaSpecs.Worker.template.spec.nodeSelector.[mip3d.io/gpu-placement]
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.PREPROCESS_IMAGE
+    targets:
+      - select:
+          kind: Job
+          name: mip3d-preprocess
+        fieldPaths:
+          - spec.template.spec.containers.[name=preprocess].image
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.TRAIN_IMAGE
+    targets:
+      - select:
+          kind: PyTorchJob
+          name: mip3d-bone-finetune
+        fieldPaths:
+          - spec.pytorchReplicaSpecs.Worker.template.spec.containers.[name=pytorch].image
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.MLFLOW_IMAGE
+    targets:
+      - select:
+          kind: Deployment
+          name: mlflow
+        fieldPaths:
+          - spec.template.spec.containers.[name=mlflow].image
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.MLFLOW_ARTIFACT_DESTINATION
+    targets:
+      - select:
+          kind: ConfigMap
+          name: mlflow-settings
+        fieldPaths:
+          - data.MLFLOW_ARTIFACT_DESTINATION
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.AZURE_STORAGE_ACCOUNT_URL
+    targets:
+      - select:
+          kind: ConfigMap
+          name: mlflow-settings
+        fieldPaths:
+          - data.AZURE_STORAGE_ACCOUNT_URL
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.BLOB_STORAGE_ACCOUNT
+    targets:
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-raw
+        fieldPaths:
+          - spec.csi.volumeAttributes.storageAccount
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-prepared
+        fieldPaths:
+          - spec.csi.volumeAttributes.storageAccount
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-models
+        fieldPaths:
+          - spec.csi.volumeAttributes.storageAccount
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-runs
+        fieldPaths:
+          - spec.csi.volumeAttributes.storageAccount
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.BLOB_RESOURCE_GROUP
+    targets:
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-raw
+        fieldPaths:
+          - spec.csi.volumeAttributes.resourceGroup
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-prepared
+        fieldPaths:
+          - spec.csi.volumeAttributes.resourceGroup
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-models
+        fieldPaths:
+          - spec.csi.volumeAttributes.resourceGroup
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-runs
+        fieldPaths:
+          - spec.csi.volumeAttributes.resourceGroup
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.BLOB_SUBSCRIPTION_ID
+    targets:
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-raw
+        fieldPaths:
+          - spec.csi.volumeAttributes.subscriptionID
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-prepared
+        fieldPaths:
+          - spec.csi.volumeAttributes.subscriptionID
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-models
+        fieldPaths:
+          - spec.csi.volumeAttributes.subscriptionID
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-runs
+        fieldPaths:
+          - spec.csi.volumeAttributes.subscriptionID
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.RAW_BLOB_VOLUME_HANDLE
+    targets:
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-raw
+        fieldPaths:
+          - spec.csi.volumeHandle
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.PREPARED_BLOB_VOLUME_HANDLE
+    targets:
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-prepared
+        fieldPaths:
+          - spec.csi.volumeHandle
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.MODELS_BLOB_VOLUME_HANDLE
+    targets:
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-models
+        fieldPaths:
+          - spec.csi.volumeHandle
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.RUNS_BLOB_VOLUME_HANDLE
+    targets:
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-runs
+        fieldPaths:
+          - spec.csi.volumeHandle
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.PRIVATE_ENDPOINT_CIDR
+    targets:
+      - select:
+          kind: NetworkPolicy
+          name: allow-mlflow-private-backend
+        fieldPaths:
+          - spec.egress.0.to.0.ipBlock.cidr

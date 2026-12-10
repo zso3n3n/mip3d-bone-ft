@@ -1,0 +1,29 @@
+FROM python:3.9.25-slim-bookworm@sha256:a02e9c5406c416c504d6c9a1a306ff4080c3173f1008d192f953bd20382a2d5c
+
+LABEL org.opencontainers.image.title="mip3d-bone-data-prep" \
+      org.opencontainers.image.description="CPU preprocessing image for TotalSegmentator bone data" \
+      org.opencontainers.image.licenses="non-commercial"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    UV_NO_CACHE=1
+
+RUN python -m pip install --no-cache-dir uv==0.4.30 \
+    && uv pip install --system \
+      numpy==1.26.4 \
+      nibabel==5.3.2 \
+      psutil==5.9.6 \
+      tqdm==4.66.0
+
+COPY --chown=10001:10001 src/data_prep/ /app/
+COPY --chown=10001:10001 --chmod=0755 docker/entrypoint-data-prep.sh /usr/local/bin/data-prep-entrypoint
+
+RUN mkdir -p /data /output \
+    && chown 10001:10001 /data /output
+
+WORKDIR /app
+USER 10001:10001
+
+ENTRYPOINT ["/usr/local/bin/data-prep-entrypoint"]
+CMD ["--help"]

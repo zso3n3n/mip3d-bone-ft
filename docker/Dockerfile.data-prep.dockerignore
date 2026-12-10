@@ -1,0 +1,10 @@
+.env
+.env.*
+**
+!src/
+!src/data_prep/
+!src/data_prep/**
+!docker/
+!docker/entrypoint-data-prep.sh
+src/data_prep/**/__pycache__/
+src/data_prep/**/*.pyc

@@ -1,0 +1,165 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: mip3d-blob-raw
+spec:
+  capacity:
+    storage: 16Ti
+  accessModes:
+    - ReadOnlyMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  mountOptions:
+    - -o
+    - allow_other
+    - --file-cache-timeout-in-seconds=120
+  csi:
+    driver: blob.csi.azure.com
+    readOnly: true
+    volumeHandle: RAW_BLOB_VOLUME_HANDLE_PLACEHOLDER
+    volumeAttributes:
+      containerName: raw
+      storageAccount: BLOB_STORAGE_ACCOUNT_PLACEHOLDER
+      resourceGroup: BLOB_RESOURCE_GROUP_PLACEHOLDER
+      subscriptionID: BLOB_SUBSCRIPTION_ID_PLACEHOLDER
+      protocol: fuse
+      mountWithWorkloadIdentityToken: "true"
+      clientID: WORKLOAD_IDENTITY_CLIENT_ID_PLACEHOLDER
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mip3d-blob-raw
+  namespace: mip3d-bone-ft
+spec:
+  accessModes:
+    - ReadOnlyMany
+  storageClassName: ""
+  volumeName: mip3d-blob-raw
+  resources:
+    requests:
+      storage: 16Ti
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: mip3d-blob-prepared
+spec:
+  capacity:
+    storage: 16Ti
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  mountOptions:
+    - -o
+    - allow_other
+    - --file-cache-timeout-in-seconds=120
+  csi:
+    driver: blob.csi.azure.com
+    volumeHandle: PREPARED_BLOB_VOLUME_HANDLE_PLACEHOLDER
+    volumeAttributes:
+      containerName: prepared
+      storageAccount: BLOB_STORAGE_ACCOUNT_PLACEHOLDER
+      resourceGroup: BLOB_RESOURCE_GROUP_PLACEHOLDER
+      subscriptionID: BLOB_SUBSCRIPTION_ID_PLACEHOLDER
+      protocol: fuse
+      mountWithWorkloadIdentityToken: "true"
+      clientID: WORKLOAD_IDENTITY_CLIENT_ID_PLACEHOLDER
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mip3d-blob-prepared
+  namespace: mip3d-bone-ft
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  volumeName: mip3d-blob-prepared
+  resources:
+    requests:
+      storage: 16Ti
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: mip3d-blob-models
+spec:
+  capacity:
+    storage: 16Ti
+  accessModes:
+    - ReadOnlyMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  mountOptions:
+    - -o
+    - allow_other
+    - --file-cache-timeout-in-seconds=120
+  csi:
+    driver: blob.csi.azure.com
+    readOnly: true
+    volumeHandle: MODELS_BLOB_VOLUME_HANDLE_PLACEHOLDER
+    volumeAttributes:
+      containerName: models
+      storageAccount: BLOB_STORAGE_ACCOUNT_PLACEHOLDER
+      resourceGroup: BLOB_RESOURCE_GROUP_PLACEHOLDER
+      subscriptionID: BLOB_SUBSCRIPTION_ID_PLACEHOLDER
+      protocol: fuse
+      mountWithWorkloadIdentityToken: "true"
+      clientID: WORKLOAD_IDENTITY_CLIENT_ID_PLACEHOLDER
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mip3d-blob-models
+  namespace: mip3d-bone-ft
+spec:
+  accessModes:
+    - ReadOnlyMany
+  storageClassName: ""
+  volumeName: mip3d-blob-models
+  resources:
+    requests:
+      storage: 16Ti
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: mip3d-blob-runs
+spec:
+  capacity:
+    storage: 16Ti
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  mountOptions:
+    - -o
+    - allow_other
+    - --file-cache-timeout-in-seconds=120
+  csi:
+    driver: blob.csi.azure.com
+    volumeHandle: RUNS_BLOB_VOLUME_HANDLE_PLACEHOLDER
+    volumeAttributes:
+      containerName: runs
+      storageAccount: BLOB_STORAGE_ACCOUNT_PLACEHOLDER
+      resourceGroup: BLOB_RESOURCE_GROUP_PLACEHOLDER
+      subscriptionID: BLOB_SUBSCRIPTION_ID_PLACEHOLDER
+      protocol: fuse
+      mountWithWorkloadIdentityToken: "true"
+      clientID: WORKLOAD_IDENTITY_CLIENT_ID_PLACEHOLDER
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mip3d-blob-runs
+  namespace: mip3d-bone-ft
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  volumeName: mip3d-blob-runs
+  resources:
+    requests:
+      storage: 16Ti

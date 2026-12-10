@@ -10,7 +10,6 @@ import time
 import random
 import torch
 import os
-import shutil
 import torch.nn as nn
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -116,24 +115,32 @@ class Trainer:
             self.scaler = None
             self.logger.info("Mixed precision training disabled")
         
-        # checkpoints
         self.checkpoint_dir = Path(config['training'].get('checkpoint_dir', './checkpoints'))
-        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-
-        # where to stream out validation predictions
-        preds_dir = config['training'].get('predictions_dir')
-        self.predictions_dir = Path(preds_dir)
         if self.global_rank == 0:
-            self.predictions_dir.mkdir(parents=True, exist_ok=True)
-            self.async_saver = AsyncPredictionSaver(
-                self.predictions_dir, 
-                self.config, 
-                self.logger,
-                queue_size=self.config['training'].get('async_save_queue_size', 10)
-            )
-            self.async_saver.start_worker()
+            self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+        preds_dir = config['training'].get('predictions_dir')
+        self.predictions_dir = Path(preds_dir) if preds_dir else None
+        if self.global_rank == 0:
+            if self.predictions_dir:
+                self.predictions_dir.mkdir(parents=True, exist_ok=True)
+                self.async_saver = AsyncPredictionSaver(
+                    self.predictions_dir,
+                    self.config,
+                    self.logger,
+                    queue_size=self.config['training'].get('async_save_queue_size', 10)
+                )
+                self.async_saver.start_worker()
+            else:
+                self.async_saver = None
+                self.logger.warning(
+                    "No predictions_dir configured; prediction saving is disabled"
+                )
         else:
             self.async_saver = None
+
+        if dist.is_initialized():
+            dist.barrier()
     
     def _setup_ddp(self):
         """Setup Distributed Data Parallel."""
@@ -233,6 +240,31 @@ class Trainer:
       
         return opt, sched
     
+    def _reduce_epoch_metrics(
+        self,
+        metrics: Dict[str, float],
+        batch_count: int,
+    ) -> Dict[str, float]:
+        """Reduce batch-weighted metrics across every distributed worker."""
+        if self.world_size == 1:
+            return {
+                key: value / batch_count if batch_count else 0.0
+                for key, value in metrics.items()
+            }
+
+        reduced: Dict[str, float] = {}
+        for key, value in metrics.items():
+            numerator = torch.tensor(value, dtype=torch.float64, device=self.device)
+            denominator = torch.tensor(batch_count, dtype=torch.float64, device=self.device)
+            dist.all_reduce(numerator, op=dist.ReduceOp.SUM)
+            dist.all_reduce(denominator, op=dist.ReduceOp.SUM)
+            reduced[key] = (
+                numerator.item() / denominator.item()
+                if denominator.item() > 0
+                else 0.0
+            )
+        return reduced
+
     def train_epoch(self) -> Dict[str, float]:
         self.model.train()
         epoch_m = defaultdict(float)
@@ -327,9 +359,7 @@ class Trainer:
             
             self.global_step += 1
         
-        # Average metrics
-        for k in epoch_m:
-            epoch_m[k] /= n
+        epoch_m = self._reduce_epoch_metrics(epoch_m, n)
         
         # Step scheduler
         self.scheduler.step()
@@ -389,8 +419,7 @@ class Trainer:
 
                     self.logger.info(f"E{self.current_epoch} B{idx}/{n} ValLoss {total:.4f} ({loss_str})")
 
-        for k in epoch_m:
-            epoch_m[k] /= n
+        epoch_m = self._reduce_epoch_metrics(epoch_m, n)
         self.logger.info(f"Val epoch {self.current_epoch} done in {time.time()-start:.2f}s")
         self.logger.info(f"Val epoch {self.current_epoch} metrics: {dict(epoch_m)}")
         return dict(epoch_m)
@@ -424,13 +453,21 @@ class Trainer:
         """Collect all prediction data needed for saving."""
         self.model.eval()
         mask_threshold = self.config['inference'].get('mask_threshold', 0.5)
+        prediction_loader = DataLoader(
+            self.val_dataloader.dataset,
+            batch_size=self.val_dataloader.batch_size or 1,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=self.val_dataloader.collate_fn,
+            pin_memory=False,
+        )
 
         # 1. First pass: collect metadata
         subject_slices = defaultdict(set)
         subject_image_paths = {}
         subject_mask_paths = defaultdict(dict)
         
-        for batch in self.val_dataloader:
+        for batch in prediction_loader:
             for i in range(len(batch['subject_id'])):
                 subj = str(batch['subject_id'][i])
                 z = int(batch['slice_idx'][i].item())
@@ -453,7 +490,7 @@ class Trainer:
         subject_pred_masks = {}
 
         with torch.no_grad():
-            for batch in self.val_dataloader:
+            for batch in prediction_loader:
                 batch_subjects = [str(sid) for sid in batch['subject_id']]
                 if not any(subj in selected_subjects for subj in batch_subjects):
                     continue
@@ -499,6 +536,14 @@ class Trainer:
 
     def _log_epoch_metrics(self, metrics: Dict[str, float]):
         """Log metrics with retry and batching."""
+        metrics_file = self.checkpoint_dir / f"metrics_epoch_{self.current_epoch}.json"
+        import json
+        with open(metrics_file, 'w') as metrics_stream:
+            json.dump(metrics, metrics_stream, indent=2, sort_keys=True)
+
+        if self.global_rank != 0:
+            return
+
         try:
             # Log in smaller batches to avoid timeouts
             batch_size = 10
@@ -509,14 +554,11 @@ class Trainer:
             self.logger.debug(f"✅ MLflow epoch metrics logged successfully")
         except Exception as e:
             self.logger.error(f"❌ MLflow logging failed, saving locally: {e}")
-            # Save to local file as backup
-            metrics_file = self.checkpoint_dir / f"metrics_epoch_{self.current_epoch}.json"
-            import json
-            with open(metrics_file, 'w') as f:
-                json.dump(metrics, f)
 
     def _log_step_metrics(self, step: int, losses: dict, scores: dict):
         """Log lightweight metrics to MLflow every n steps."""
+        if self.global_rank != 0 or not os.environ.get('MLFLOW_TRACKING_URI'):
+            return
         metrics = {
             'step_total_loss': losses.get('total', 0.0)
         }
@@ -531,6 +573,8 @@ class Trainer:
 
     def _log_val_step_metrics(self, step: int, losses: dict, scores: dict):
         """Log lightweight validation metrics to MLflow every n steps."""
+        if self.global_rank != 0 or not os.environ.get('MLFLOW_TRACKING_URI'):
+            return
         metrics = {
             'val_step_total_loss': losses.get('total', 0.0)
         }
@@ -551,7 +595,9 @@ class Trainer:
             self.logger.info(f"Async saver: queue={queue_size}, active={is_active}")
     
     def save_checkpoint(self, epoch: int, metrics: Dict[str, float]):
-        
+        if self.global_rank != 0:
+            return
+
         model_to_save = self.model.module if hasattr(self.model, 'module') else self.model
         chk = {
             'epoch': epoch,
@@ -567,10 +613,17 @@ class Trainer:
             chk['scaler_state_dict'] = self.scaler.state_dict()
         
         path = self.checkpoint_dir / f"checkpoint_epoch_{epoch}.pt"
-        torch.save(chk, path)
+        temporary_path = path.with_suffix(f"{path.suffix}.tmp")
+        torch.save(chk, temporary_path)
+        os.replace(temporary_path, path)
+        self.logger.info("Checkpoint committed to %s", path)
     
     def load_checkpoint(self, checkpoint_path: str):
-        chk = torch.load(checkpoint_path, map_location=self.device)
+        checkpoint = Path(checkpoint_path)
+        if not checkpoint.is_file():
+            raise FileNotFoundError(f"Resume checkpoint does not exist: {checkpoint}")
+
+        chk = torch.load(checkpoint, map_location=self.device)
         model_to_load = self.model.module if hasattr(self.model, 'module') else self.model
         model_to_load.load_state_dict(chk['model_state_dict'])
         self.optimizer.load_state_dict(chk['optimizer_state_dict'])
@@ -580,7 +633,7 @@ class Trainer:
         self.best_metric = chk['best_metric']
         if self.use_amp and self.scaler and 'scaler_state_dict' in chk:
             self.scaler.load_state_dict(chk['scaler_state_dict'])
-        self.logger.info(f"Resumed from checkpoint {checkpoint_path} at epoch {self.current_epoch}")
+        self.logger.info(f"Resumed from checkpoint {checkpoint} at epoch {self.current_epoch}")
 
 
     def train(self, num_epochs: int):
@@ -588,7 +641,7 @@ class Trainer:
         self.logger.debug(f"Training config: {self.config}")
 
         try:
-            for epoch in range(num_epochs):
+            for epoch in range(self.current_epoch, num_epochs):
                 self.current_epoch = epoch
                 self.logger.info(f"{'='*20} Start Epoch {epoch}/{num_epochs-1} {'='*20} ")
                 
@@ -608,7 +661,7 @@ class Trainer:
                         torch.cuda.empty_cache()
                     else:
                         self.logger.error(f"Error in train epoch {epoch}: {e}")
-                        raise
+                    raise
                 
                 # Synchronize after training
                 if self.world_size > 1:
@@ -651,7 +704,7 @@ class Trainer:
                 if self.async_saver.wait_for_completion(timeout=self.config['training'].get('async_save_timeout', 120)):
                     self.logger.info("All async saves completed successfully")
                 else:
-                    self.logger.warning("Some async saves may not have completed")
+                    raise RuntimeError("Prediction saves did not complete before job exit")
                 
                 self.log_async_status()
                 self.async_saver.stop_worker()
