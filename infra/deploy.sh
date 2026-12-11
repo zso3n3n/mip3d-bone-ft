@@ -12,7 +12,7 @@ usage() {
   cat <<'EOF'
 Usage: infra/deploy.sh {preflight|provision}
 
-preflight  Validate the active subscription, region, H100 SKU, and configuration.
+preflight  Validate the active subscription, region, and configuration.
 provision  Create or reconcile the lightweight AKS Automatic sandbox.
 
 Set configuration in .env or export ENV_FILE=/path/to/environment-file.
@@ -107,11 +107,6 @@ infra_validate_configuration() {
 infra_preflight() {
   local actual_tenant
   local automatic_cluster_versions
-  local h100_quota_current
-  local h100_quota_limit
-  local h100_quota_remaining
-  local h100_quota_values
-  local restriction_codes
 
   aks_require_command az
   aks_require_command envsubst
@@ -130,31 +125,6 @@ infra_preflight() {
   )"
   (( automatic_cluster_versions > 0 )) ||
     aks_die "No AKS versions are available in ${AKS_REGION}."
-
-  h100_quota_values="$(
-    az vm list-usage --subscription "${SUBSCRIPTION_ID}" \
-      --location "${AKS_REGION}" \
-      --query "[?name.value=='standardNDSH100v5Family'] | [0] | join(' ', [to_string(currentValue), to_string(limit)])" \
-      -o tsv
-  )"
-  read -r h100_quota_current h100_quota_limit <<< "${h100_quota_values}"
-  if [[ -n "${h100_quota_limit}" && -n "${h100_quota_current}" ]]; then
-    h100_quota_remaining=$(( h100_quota_limit - h100_quota_current ))
-    if (( h100_quota_remaining < 384 )); then
-      printf \
-        'Warning: H100 family quota has %s vCPUs available; four nodes need 384.\n' \
-        "${h100_quota_remaining}" >&2
-    fi
-  fi
-
-  restriction_codes="$(
-    az vm list-skus --subscription "${SUBSCRIPTION_ID}" \
-      --location "${AKS_REGION}" \
-      --size "${AKS_H100_VM_SIZE:-Standard_ND96isr_H100_v5}" \
-      --query "[].restrictions[].reasonCode" -o tsv
-  )"
-  [[ -z "${restriction_codes}" ]] ||
-    aks_die "The H100 SKU is restricted in ${AKS_REGION}: ${restriction_codes}"
 
   printf 'Preflight passed for %s in %s.\n' \
     "${SUBSCRIPTION_ID}" "${AKS_REGION}"
@@ -253,6 +223,8 @@ infra_ensure_identity() {
 infra_ensure_storage() {
   local storage_id
   local private_endpoint_name
+  local private_endpoint_ip
+  local record_ip
   local zone_name="privatelink.blob.core.windows.net"
   local container
   local containers=(raw prepared models runs)
@@ -338,6 +310,62 @@ infra_ensure_storage() {
       --private-dns-zone "${zone_name}" --zone-name blob \
       --output none
   fi
+
+  private_endpoint_ip="$(
+    az network private-endpoint show \
+      --subscription "${SUBSCRIPTION_ID}" \
+      --resource-group "${RESOURCE_GROUP}" \
+      --name "${private_endpoint_name}" \
+      --query "customDnsConfigs[?fqdn=='${STORAGE_ACCOUNT_NAME}.blob.core.windows.net'].ipAddresses[0] | [0]" \
+      -o tsv
+  )"
+  [[ -n "${private_endpoint_ip}" ]] ||
+    aks_die "Private Blob endpoint ${private_endpoint_name} has no IP address."
+  if ! az network private-dns record-set a show \
+    --subscription "${SUBSCRIPTION_ID}" \
+    --resource-group "${RESOURCE_GROUP}" \
+    --zone-name "${zone_name}" \
+    --name "${STORAGE_ACCOUNT_NAME}" \
+    --only-show-errors >/dev/null 2>&1; then
+    az network private-dns record-set a create \
+      --subscription "${SUBSCRIPTION_ID}" \
+      --resource-group "${RESOURCE_GROUP}" \
+      --zone-name "${zone_name}" \
+      --name "${STORAGE_ACCOUNT_NAME}" \
+      --ttl 60 --output none
+  fi
+  while read -r record_ip; do
+    [[ -n "${record_ip}" ]] || continue
+    [[ "${record_ip}" == "${private_endpoint_ip}" ]] && continue
+    az network private-dns record-set a remove-record \
+      --subscription "${SUBSCRIPTION_ID}" \
+      --resource-group "${RESOURCE_GROUP}" \
+      --zone-name "${zone_name}" \
+      --record-set-name "${STORAGE_ACCOUNT_NAME}" \
+      --ipv4-address "${record_ip}" --output none
+  done < <(
+    az network private-dns record-set a show \
+      --subscription "${SUBSCRIPTION_ID}" \
+      --resource-group "${RESOURCE_GROUP}" \
+      --zone-name "${zone_name}" \
+      --name "${STORAGE_ACCOUNT_NAME}" \
+      --query 'aRecords[].ipv4Address' -o tsv
+  )
+  if [[ "$(
+    az network private-dns record-set a show \
+      --subscription "${SUBSCRIPTION_ID}" \
+      --resource-group "${RESOURCE_GROUP}" \
+      --zone-name "${zone_name}" \
+      --name "${STORAGE_ACCOUNT_NAME}" \
+      --query "contains(aRecords[].ipv4Address, '${private_endpoint_ip}')" -o tsv
+  )" != "true" ]]; then
+    az network private-dns record-set a add-record \
+      --subscription "${SUBSCRIPTION_ID}" \
+      --resource-group "${RESOURCE_GROUP}" \
+      --zone-name "${zone_name}" \
+      --record-set-name "${STORAGE_ACCOUNT_NAME}" \
+      --ipv4-address "${private_endpoint_ip}" --output none
+  fi
 }
 
 infra_ensure_registry() {
@@ -398,7 +426,10 @@ infra_ensure_cluster() {
     az aks update --subscription "${SUBSCRIPTION_ID}" \
       --resource-group "${RESOURCE_GROUP}" --name "${AKS_CLUSTER_NAME}" \
       --api-server-authorized-ip-ranges "${AKS_API_ALLOWED_IPS}" \
-      --attach-acr "${acr_id}" --enable-blob-driver --output none
+      --attach-acr "${acr_id}" --enable-blob-driver --yes --output none
+    az aks wait --subscription "${SUBSCRIPTION_ID}" \
+      --resource-group "${RESOURCE_GROUP}" --name "${AKS_CLUSTER_NAME}" \
+      --updated --timeout 1800
   fi
 
   az aks get-credentials --subscription "${SUBSCRIPTION_ID}" \
@@ -406,7 +437,7 @@ infra_ensure_cluster() {
     --overwrite-existing
   kubectl config set-context --current --namespace="${AKS_NAMESPACE}" >/dev/null
 
-  export AKS_H100_MAX_NODES AKS_H100_VCPUS_PER_NODE
+  export AKS_H100_VM_SIZE AKS_H100_MAX_NODES AKS_H100_VCPUS_PER_NODE
   export AKS_H100_MAX_CPUS="${managed_gpu_cpus}"
   export AKS_H100_MAX_GPUS="$(( AKS_H100_MAX_NODES * AKS_H100_GPUS_PER_NODE ))"
   mkdir -p "${AKS_ROOT_DIR}/artifacts/aks"
@@ -421,6 +452,7 @@ infra_ensure_workload_identity() {
   local workload_client_id
   local workload_principal_id
   local storage_id
+  local existing_issuer
 
   issuer="$(
     az aks show --subscription "${SUBSCRIPTION_ID}" \
@@ -443,12 +475,24 @@ infra_ensure_workload_identity() {
       --name "${STORAGE_ACCOUNT_NAME}" --query id -o tsv
   )"
 
-  if ! az identity federated-credential show \
-    --subscription "${SUBSCRIPTION_ID}" \
-    --resource-group "${RESOURCE_GROUP}" \
-    --identity-name "${AKS_WORKLOAD_IDENTITY_NAME}" \
-    --name "aks-${AKS_NAMESPACE}-${AKS_WORKLOAD_IDENTITY_SERVICE_ACCOUNT}" \
-    --only-show-errors >/dev/null 2>&1; then
+  existing_issuer="$(
+    az identity federated-credential show \
+      --subscription "${SUBSCRIPTION_ID}" \
+      --resource-group "${RESOURCE_GROUP}" \
+      --identity-name "${AKS_WORKLOAD_IDENTITY_NAME}" \
+      --name "aks-${AKS_NAMESPACE}-${AKS_WORKLOAD_IDENTITY_SERVICE_ACCOUNT}" \
+      --query issuer -o tsv 2>/dev/null || true
+  )"
+  if [[ -n "${existing_issuer}" && "${existing_issuer}" != "${issuer}" ]]; then
+    az identity federated-credential delete \
+      --subscription "${SUBSCRIPTION_ID}" \
+      --resource-group "${RESOURCE_GROUP}" \
+      --identity-name "${AKS_WORKLOAD_IDENTITY_NAME}" \
+      --name "aks-${AKS_NAMESPACE}-${AKS_WORKLOAD_IDENTITY_SERVICE_ACCOUNT}" \
+      --yes --output none
+    existing_issuer=""
+  fi
+  if [[ -z "${existing_issuer}" ]]; then
     az identity federated-credential create \
       --subscription "${SUBSCRIPTION_ID}" \
       --resource-group "${RESOURCE_GROUP}" \

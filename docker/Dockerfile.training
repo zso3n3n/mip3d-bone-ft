@@ -21,6 +21,8 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
       build-essential \
       ca-certificates \
+      gcc-12 \
+      g++-12 \
       git \
       ibverbs-providers \
       libibverbs1 \
@@ -75,15 +77,20 @@ RUN /opt/venv/bin/uv pip install --python /opt/venv/bin/python \
       safetensors==0.4.1 \
       protobuf==3.20.3 \
       pytz==2023.3 \
-    && MAX_JOBS=4 TORCH_CUDA_ARCH_LIST="7.0 7.5 8.0 8.6 8.9 9.0" \
+    && CC=/usr/bin/gcc-12 \
+      CXX=/usr/bin/g++-12 \
+      CUDAHOSTCXX=/usr/bin/g++-12 \
+      MAX_JOBS=4 \
+      TORCH_CUDA_ARCH_LIST="7.0 7.5 8.0 8.6 8.9 9.0" \
       FORCE_CUDA=1 \
       /opt/venv/bin/uv pip install --python /opt/venv/bin/python --no-build-isolation \
       "git+https://github.com/MaureenZOU/detectron2-xyz.git@42121d75e10d9f858f3a91b6a39f5722c02868f0"
 
 COPY --chown=10001:10001 src/finetune/ /app/
-COPY --chown=10001:10001 --chmod=0755 docker/entrypoint-training.sh /usr/local/bin/training-entrypoint
+COPY --chown=10001:10001 docker/entrypoint-training.sh /usr/local/bin/training-entrypoint
 
-RUN mkdir -p /data /checkpoints /output \
+RUN chmod 0755 /usr/local/bin/training-entrypoint \
+    && mkdir -p /data /checkpoints /output \
     && chown -R 10001:10001 /data /checkpoints /output /app /opt/venv
 
 WORKDIR /app

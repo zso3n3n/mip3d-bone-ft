@@ -22,7 +22,9 @@ The provisioning script creates or reconciles:
 - One AKS cluster identity and one workload identity.
 - One Kubernetes service account federation for the demo namespace.
 - Storage Blob Data Contributor and Network Contributor assignments.
-- Pinned Kueue v0.19.16 and Kubeflow Training Operator v1.8.1.
+- Pinned Kueue v0.19.16 and Kubeflow Training Operator v1.8.1. The AKS
+  Automatic Kueue overlay removes optional visibility resources blocked by
+  managed-namespace policy and disables the matching visibility feature.
 
 The GPU `NodePool` uses `Standard_ND96isr_H100_v5`, starts at zero, and has a
 hard limit equal to four VMs. The VM provides eight GPUs, so the total pool
@@ -56,15 +58,13 @@ Run the read-only checks before provisioning:
 make aks-infra-preflight
 ```
 
-Preflight verifies the subscription tenant, AKS region, H100 SKU restriction,
-placeholders, names, authorized API ranges, and the four-node GPU ceiling.
+Preflight verifies the subscription tenant, AKS region, placeholders, names,
+authorized API ranges, and the four-node GPU ceiling. Azure validates H100
+availability during node-pool provisioning.
 
-At the time this migration was implemented, the subscription reported
-`NotAvailableForSubscription` for `Standard_ND96isr_H100_v5` in South Africa
-North. The H100 family quota limit was 384 vCPUs, with 96 vCPUs currently
-available. Provisioning intentionally stops until the SKU restriction is
-removed. Release three additional nodes of family quota before targeting four
-nodes from one job.
+The storage private endpoint receives an explicit Blob A record in the linked
+private DNS zone. This avoids Blob CSI mount timeouts when private endpoint
+DNS integration does not create the record automatically.
 
 ## Provision
 

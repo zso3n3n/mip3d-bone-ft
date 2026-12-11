@@ -11,8 +11,34 @@ aks_load_env
 AKS_KUEUE_VERSION="${AKS_KUEUE_VERSION:-v0.19.16}"
 AKS_TRAINING_OPERATOR_VERSION="${AKS_TRAINING_OPERATOR_VERSION:-v1.8.1}"
 
+aks_restore_kueue_webhook_policy() {
+  local resource
+  local name
+  local patch
+  local separator
+
+  for resource in \
+    mutatingwebhookconfiguration/kueue-mutating-webhook-configuration \
+    validatingwebhookconfiguration/kueue-validating-webhook-configuration; do
+    patch='{"webhooks":['
+    separator=""
+    while read -r name; do
+      [[ -n "${name}" ]] || continue
+      patch+="${separator}{\"name\":\"${name}\",\"failurePolicy\":\"Fail\"}"
+      separator=","
+    done < <(
+      kubectl get "${resource}" \
+        -o 'jsonpath={range .webhooks[*]}{.name}{"\n"}{end}'
+    )
+    patch+=']}'
+    kubectl patch "${resource}" --type=strategic --patch "${patch}"
+  done
+}
+
 [[ "${AKS_KUEUE_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
   aks_die "AKS_KUEUE_VERSION must be a semantic version tag."
+[[ "${AKS_KUEUE_VERSION}" == "v0.19.16" ]] ||
+  aks_die "AKS_KUEUE_VERSION must be the pinned v0.19.16 release."
 [[ "${AKS_TRAINING_OPERATOR_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
   aks_die "AKS_TRAINING_OPERATOR_VERSION must be a semantic version tag."
 
@@ -29,13 +55,15 @@ case "${1:-install}" in
     kubectl rollout status deployment/training-operator \
       --namespace=kubeflow --timeout=300s
 
-    kubectl apply --server-side \
-      -f "https://github.com/kubernetes-sigs/kueue/releases/download/${AKS_KUEUE_VERSION}/manifests.yaml"
+    kubectl kustomize "${AKS_ROOT_DIR}/k8s/infra/kueue" |
+      sed 's/^[[:space:]]*failurePolicy: Fail$/  failurePolicy: Ignore/' |
+      kubectl apply --server-side -f -
     kubectl apply -f "${AKS_ROOT_DIR}/k8s/infra/kueue-config.yaml"
     kubectl rollout restart deployment/kueue-controller-manager \
       --namespace=kueue-system
     kubectl rollout status deployment/kueue-controller-manager \
       --namespace=kueue-system --timeout=300s
+    aks_restore_kueue_webhook_policy
     ;;
   -h|--help|help)
     cat <<'EOF'

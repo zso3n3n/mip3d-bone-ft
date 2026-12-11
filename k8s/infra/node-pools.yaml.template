@@ -54,7 +54,7 @@ spec:
   gpu:
     mode: Driver
     nvidia:
-      managementMode: Managed
+      managementMode: Unmanaged
   tags:
     workload: mip3d-bone-ft
     managedBy: azure-cli

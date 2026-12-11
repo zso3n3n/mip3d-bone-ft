@@ -19,6 +19,8 @@ data:
     clientConnection:
       qps: 300
       burst: 500
+    featureGates:
+      VisibilityOnDemand: false
     integrations:
       frameworks:
         - batch/job
