@@ -1,0 +1,108 @@
+apiVersion: karpenter.azure.com/v1beta1
+kind: AKSNodeClass
+metadata:
+  name: mip3d-cpu
+spec:
+  imageFamily: Ubuntu
+  tags:
+    workload: mip3d-bone-ft
+    managedBy: azure-cli
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: mip3d-cpu
+spec:
+  limits:
+    cpu: "16"
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m
+  template:
+    metadata:
+      labels:
+        mip3d.io/compute-class: cpu
+    spec:
+      nodeClassRef:
+        group: karpenter.azure.com
+        kind: AKSNodeClass
+        name: mip3d-cpu
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        - key: karpenter.azure.com/sku-name
+          operator: In
+          values: ["Standard_D8ds_v5"]
+      startupTaints:
+        - key: node.cilium.io/agent-not-ready
+          effect: NoExecute
+          value: "true"
+---
+apiVersion: karpenter.azure.com/v1beta1
+kind: AKSNodeClass
+metadata:
+  name: mip3d-h100
+spec:
+  imageFamily: Ubuntu
+  gpu:
+    mode: Driver
+    nvidia:
+      managementMode: Managed
+  tags:
+    workload: mip3d-bone-ft
+    managedBy: azure-cli
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: mip3d-h100
+spec:
+  limits:
+    cpu: "${AKS_H100_MAX_CPUS}"
+    nvidia.com/gpu: "${AKS_H100_MAX_GPUS}"
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m
+  template:
+    metadata:
+      labels:
+        mip3d.io/gpu-placement: h100-training
+    spec:
+      nodeClassRef:
+        group: karpenter.azure.com
+        kind: AKSNodeClass
+        name: mip3d-h100
+      taints:
+        - key: workload.azure.com/accelerator
+          value: h100
+          effect: NoSchedule
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        - key: karpenter.azure.com/sku-name
+          operator: In
+          values: ["${AKS_H100_VM_SIZE}"]
+        - key: karpenter.azure.com/sku-gpu-manufacturer
+          operator: In
+          values: ["nvidia"]
+        - key: karpenter.azure.com/sku-gpu-name
+          operator: In
+          values: ["H100"]
+      startupTaints:
+        - key: node.cilium.io/agent-not-ready
+          effect: NoExecute
+          value: "true"

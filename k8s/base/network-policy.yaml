@@ -52,23 +52,18 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-mlflow-private-backend
+  name: allow-data-import-https
   namespace: mip3d-bone-ft
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: mlflow
+      app.kubernetes.io/name: mip3d-data-import
   policyTypes:
     - Egress
   egress:
     - to:
         - ipBlock:
-            # RFC 5737 documentation range. Replace through the example overlay.
-            cidr: 198.51.100.0/24
+            cidr: 0.0.0.0/0
       ports:
         - protocol: TCP
           port: 443
-        - protocol: TCP
-          port: 5432
-        - protocol: TCP
-          port: 3306

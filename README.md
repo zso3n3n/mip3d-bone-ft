@@ -14,16 +14,16 @@ not a validated clinical application or a production inference service.
 
 | Path | Purpose |
 | --- | --- |
-| `Makefile`, `scripts/` | Local commands, AKS job submission, transfers, and viewer |
+| `Makefile`, `scripts/` | Local commands, AKS job submission, and viewer |
 | `envs/local_mamba.yaml` | Local Python and uv environment |
 | `envs/requirements-local.txt` | Local viewer dependencies installed with uv |
 | `docker/` | Portable preprocessing and CUDA/NCCL training images |
-| `infra/` | Bicep for the AKS, ACR, Storage, identity, and monitoring foundation |
-| `k8s/` | Kueue, Kubeflow, Blob CSI, MLflow, and workload manifests |
+| `infra/` | Bash and Azure CLI for AKS Automatic, ACR, Storage, and identity |
+| `k8s/` | Kueue, Kubeflow, Blob CSI, NAP, and workload manifests |
 | `src/data_prep/` | Extractors for Kubernetes preprocessing jobs |
 | `src/finetune/config.yaml` | Model, sampling, optimization, and loss settings |
 | `src/finetune/MedImageParse3d/` | Vendored model implementation |
-| `data/`, `model/` | Downloaded data and base model; ignored by Git |
+| `model/` | Local base model; ignored by Git |
 
 ## Set up the local environment
 
@@ -42,9 +42,9 @@ python scripts/view_nii.py --help
 ```
 
 The local environment uses Python 3.11 and supports the NIfTI viewer. The workflow
-scripts also require external tools: `make`, `wget`, Azure CLI, `kubectl`, and
-AzCopy. The interactive viewer requires a working graphical
-display, including display support when using WSL.
+scripts also require external tools: `make`, Azure CLI, `kubectl`, and AzCopy.
+The interactive viewer requires a working graphical display, including display
+support when using WSL.
 
 This is **not a local training environment**. Preprocessing and training run in
 the AKS container images under `docker/`.
@@ -57,42 +57,65 @@ The operational path uses the resources under `infra/`, `docker/`, and `k8s/`.
 The target platform uses:
 
 - South Africa North
-- One `Standard_ND96isr_H100_v5` node for the initial test
-- The same pool can scale to two nodes for the later full run
-- Eight one-GPU workers and `AKS_PYTORCH_MAX_EPOCHS=1` for the initial smoke test
+- AKS Automatic with Node Auto-Provisioning
+- `Standard_ND96isr_H100_v5` with a zero-node baseline and a four-node maximum
+- Eight to 32 one-GPU workers, selected per job
+- `AKS_PYTORCH_MAX_EPOCHS=1` for the initial smoke test
 - One GPU process per Kubernetes worker
 - Kubeflow `PyTorchJob` plus Kueue gang admission
-- AKS-managed NVIDIA GPU software
-- New private ACR and Storage resources
-- Workload identity and Blob CSI
+- AKS-managed NVIDIA GPU software and system nodes
+- Basic public ACR
+- Private Storage with workload identity and Blob CSI
 
-Validate the infrastructure templates before deployment:
+Validate the Azure CLI configuration before deployment:
 
 ```bash
-make aks-bicep-whatif
+make aks-infra-preflight
 ```
 
-Build the images, upload the raw data and base checkpoint, then render and
-submit the jobs:
+Provision the Azure infrastructure:
 
 ```bash
+make aks-infra-deploy
+```
+
+Build each image with job-specific values, import the dataset inside AKS,
+upload the base checkpoint from a VNet-connected management host, then submit
+the jobs:
+
+```bash
+AKS_DOCKERFILE=docker/Dockerfile.data-prep \
+AKS_IMAGE_REPOSITORY=mip3d/data-prep \
+AKS_IMAGE_TAG=v1 \
 make aks-acr-build
-make aks-storage-upload-data
+
+AKS_DOCKERFILE=docker/Dockerfile.training \
+AKS_IMAGE_REPOSITORY=mip3d/train \
+AKS_IMAGE_TAG=v1 \
+make aks-acr-build
+
+AKS_IMAGE_REPOSITORY=mip3d/data-prep AKS_IMAGE_TAG=v1 \
+make aks-data-import-submit
+make aks-data-import-wait AKS_DATA_IMPORT_JOB_NAME=<job-name-from-submit>
 make aks-storage-upload-model
-make aks-render-preprocess-manifest
+
+AKS_IMAGE_REPOSITORY=mip3d/data-prep AKS_IMAGE_TAG=v1 \
 make aks-preprocess-submit
-make aks-render-pytorchjob-manifest
+
+AKS_IMAGE_REPOSITORY=mip3d/train AKS_IMAGE_TAG=v1 \
+AKS_PYTORCH_WORKER_REPLICAS=8 AKS_PYTORCH_MAX_EPOCHS=1 \
 make aks-pytorchjob-submit
 ```
 
 Copy `.env.sample` values into `.env`. Keep secrets out of `.env`; the AKS
-workflow uses Entra ID authentication. The sample contains values for the
-cluster, ACR, Storage, workload identity, and immutable job inputs.
+workflow uses Entra ID authentication. The sample contains only the Azure
+sandbox target and globally unique resource names. Pass image, command, path,
+worker-count, epoch-count, and job-name values with the individual Make target.
 
-The one-node test uses the 96 vCPUs that are currently available. Azure still
-must enable `Standard_ND96isr_H100_v5` for the target subscription in South
-Africa North. Release other H100 capacity or increase quota before the later
-two-node run.
+The pool supports one to four H100 VMs. Set
+`AKS_PYTORCH_WORKER_REPLICAS` to 8, 16, 24, or 32 before rendering a job. Azure
+still must enable `Standard_ND96isr_H100_v5` in South Africa North. The
+current subscription preflight reports that this SKU is restricted.
 
 Increase `AKS_PYTORCH_MAX_EPOCHS` only after the one-epoch smoke test writes a
 checkpoint, predictions, metrics, and a run manifest successfully.
@@ -103,9 +126,9 @@ proves the required interfaces and libraries are available.
 
 ## Configure Azure access
 
-The scripts expect the AKS cluster, ACR, and private Storage resources described
-by `infra/main.bicep`. The upload path uses Entra ID authentication. AKS access
-uses workload identity.
+The scripts expect the AKS Automatic cluster, Basic ACR, and private Storage
+resources created by `infra/deploy.sh`. The upload path uses Microsoft Entra
+authentication. AKS access uses workload identity.
 
 Copy the configuration template, then edit its placeholder values:
 
@@ -113,8 +136,9 @@ Copy the configuration template, then edit its placeholder values:
 cp .env.sample .env
 ```
 
-Set the tenant, subscription, resource group, AKS cluster, ACR, Storage,
-workload identity, and immutable input values. Keep `.env` out of Git.
+Set the Azure target, authorized operator IP, ACR name, and Storage account
+name. Add the workload identity client ID after provisioning prints it. Keep
+`.env` out of Git.
 
 Select the intended Azure context:
 
@@ -122,31 +146,54 @@ Select the intended Azure context:
 source .env
 az login
 az account set --subscription "$SUBSCRIPTION_ID"
-az configure --defaults group="$AKS_RESOURCE_GROUP"
+az configure --defaults group="$RESOURCE_GROUP"
 ```
 
-Check the active subscription before uploading data or submitting jobs.
+Check the active subscription before uploading the base checkpoint or
+submitting jobs.
+Grant the signed-in operator namespace-scoped pod and log read access after the
+cluster exists:
+
+```bash
+make aks-rbac-reader-grant
+make aks-rbac-reader-check
+```
 
 ## Prepare the dataset and base checkpoint
 
 The source is [TotalSegmentator v2.01](https://zenodo.org/records/10047292).
-The download script estimates the ZIP archive at approximately 23 GB.
-
-Run the data preparation steps:
+The repository does not download or store this archive on the local machine.
+Submit the dataset import to AKS:
 
 ```bash
-make download-data
-make aks-storage-upload-data
+AKS_IMAGE_REPOSITORY=mip3d/data-prep AKS_IMAGE_TAG=v1 \
+make aks-data-import-submit
+make aks-data-import-wait AKS_DATA_IMPORT_JOB_NAME=<job-name-from-submit>
 make aks-storage-upload-model
+
+AKS_IMAGE_REPOSITORY=mip3d/data-prep AKS_IMAGE_TAG=v1 \
 make aks-preprocess-submit
 ```
 
 | Step | Result |
 | --- | --- |
-| `download-data` | Downloads `data/TotalSegmentator_v201.zip` |
-| `aks-storage-upload-data` | Uploads the ZIP to the `raw` container |
+| `aks-data-import-submit` | Runs a resumable HTTPS download inside AKS |
+| `aks-data-import-wait` | Waits for the import and checksum marker |
 | `aks-storage-upload-model` | Uploads the base checkpoint to the `models` container |
 | `aks-preprocess-submit` | Runs the parallel extractor on AKS and writes the `prepared` container |
+
+The importer writes directly to the private Blob CSI mount through workload
+identity. The file path `/data/raw/TotalSegmentator_v201.zip` inside the pod
+maps directly to `raw/TotalSegmentator_v201.zip` in Blob Storage.
+
+The data importer requests the `mip3d.io/compute-class: cpu` label. AKS Node
+Auto-Provisioning places the job on the `mip3d-cpu` pool, which uses on-demand
+`Standard_D8ds_v5` nodes. It does not run on the H100 pool. The CPU pool can
+consolidate and scale the node back to zero after the job completes.
+
+Storage public access remains disabled because subscription policy modifies it
+to `Disabled`. Import the dataset from AKS. Use `aks-storage-upload-model` only
+from a management host with DNS and network access to the Blob private endpoint.
 
 ### Extracted data
 
@@ -181,8 +228,8 @@ Review the training and manifest configuration before submitting a job:
 | `k8s/base/training-pytorchjob.yaml` | Worker count, GPU requests, storage mounts, and communication settings |
 | `.env` | AKS cluster, image, data version, and epoch-count settings |
 
-The initial smoke-test manifest uses one
-`Standard_ND96isr_H100_v5` node, eight one-GPU workers, and one epoch.
+The initial smoke-test manifest uses eight one-GPU workers and one epoch. The
+worker count selects the H100 node target without changing infrastructure.
 
 ```bash
 make aks-pytorchjob-submit
@@ -237,25 +284,15 @@ epoch) and an improvement in the monitored validation Dice. Prediction volumes
 for selected validation subjects are reconstructed from slices and saved
 asynchronously on those saves.
 
-Download artifacts for a run:
+Training artifacts remain in the private `runs` container. The local NIfTI
+viewer is not part of the AKS data-transfer workflow. Use it only with subject
+data that is already available on the local machine:
 
-```bash
-AKS_ARTIFACT_REMOTE_PATH=runs/<job-name> make aks-artifact-download
-```
-
-Downloads are placed under `artifacts/aks/downloads`. Inspect the downloaded
-directories and pass a subject directory containing `image.nii.gz` and mask
-files to the viewer:
+The viewer displays axial, sagittal, and coronal slices with ground-truth and
+prediction overlays:
 
 ```bash
 python scripts/view_nii.py /path/to/subject
-```
-
-The viewer displays axial, sagittal, and coronal slices with ground-truth and
-prediction overlays. To inspect mask information without a graphical display:
-
-```bash
-python scripts/view_nii.py /path/to/subject --info
 ```
 
 ## Known limitations

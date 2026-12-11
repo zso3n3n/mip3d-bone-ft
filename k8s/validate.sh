@@ -6,6 +6,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 targets=(
   "${script_dir}/base"
+  "${script_dir}/infra"
   "${script_dir}/overlays/example"
   "${script_dir}/standalone/nccl-test"
 )
@@ -51,8 +52,28 @@ fi
 base_render="$(kubectl kustomize "${script_dir}/base")"
 
 grep -q '^      replicas: 8$' <<<"${base_render}"
-grep -q 'nominalQuota: "8"' <<<"${base_render}"
+grep -q 'nominalQuota: "32"' <<<"${base_render}"
+grep -q 'name: mip3d-workload' <<<"${base_render}"
+! grep -q 'name: mlflow' <<<"${base_render}"
 grep -q 'sizeLimit: 128Gi' <<<"${base_render}"
 grep -q 'nvidia.com/gpu: "1"' <<<"${base_render}"
 grep -q 'kueue.x-k8s.io/queue-name: mip3d-training' <<<"${base_render}"
+grep -q 'name: mip3d-data-import' <<<"${base_render}"
+grep -q 'name: allow-data-import-https' <<<"${base_render}"
+grep -q 'ReadWriteMany' <<<"${base_render}"
+
+rendered_node_pools="$(
+  AKS_H100_VM_SIZE=Standard_ND96isr_H100_v5 \
+  AKS_H100_MAX_CPUS=384 \
+  AKS_H100_MAX_GPUS=32 \
+    envsubst \
+      '${AKS_H100_VM_SIZE} ${AKS_H100_MAX_CPUS} ${AKS_H100_MAX_GPUS}' \
+      < "${repo_root}/k8s/infra/node-pools.yaml.template"
+)"
+grep -q 'cpu: "384"' <<<"${rendered_node_pools}"
+grep -q 'nvidia.com/gpu: "32"' <<<"${rendered_node_pools}"
+grep -q 'values: \["Standard_ND96isr_H100_v5"\]' <<<"${rendered_node_pools}"
+grep -q 'name: mip3d-cpu' <<<"${rendered_node_pools}"
+grep -q 'mip3d.io/compute-class: cpu' <<<"${rendered_node_pools}"
+grep -q 'values: \["Standard_D8ds_v5"\]' <<<"${rendered_node_pools}"
 echo "Manifest assertions: PASS"

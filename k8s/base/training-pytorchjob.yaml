@@ -25,7 +25,7 @@ spec:
             training-job: mip3d-bone-finetune
             azure.workload.identity/use: "true"
         spec:
-          serviceAccountName: mip3d-training
+          serviceAccountName: mip3d-workload
           priorityClassName: mip3d-training-high
           restartPolicy: OnFailure
           terminationGracePeriodSeconds: 120
@@ -106,10 +106,6 @@ spec:
                   value: max_split_size_mb:512,expandable_segments:False
                 - name: PYTHONUNBUFFERED
                   value: "1"
-                - name: MLFLOW_TRACKING_URI
-                  value: http://mlflow:5000
-                - name: MLFLOW_TRACKING_LOG_LEVEL
-                  value: WARN
                 - name: RUN_ID
                   valueFrom:
                     fieldRef:

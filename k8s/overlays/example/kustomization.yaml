@@ -20,22 +20,17 @@ replacements:
     targets:
       - select:
           kind: ServiceAccount
-          name: mip3d-preprocess
-        fieldPaths:
-          - metadata.annotations.[azure.workload.identity/client-id]
-      - select:
-          kind: ServiceAccount
-          name: mip3d-training
-        fieldPaths:
-          - metadata.annotations.[azure.workload.identity/client-id]
-      - select:
-          kind: ServiceAccount
-          name: mip3d-mlflow
+          name: mip3d-workload
         fieldPaths:
           - metadata.annotations.[azure.workload.identity/client-id]
       - select:
           kind: PersistentVolume
           name: mip3d-blob-raw
+        fieldPaths:
+          - spec.csi.volumeAttributes.clientID
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-raw-import
         fieldPaths:
           - spec.csi.volumeAttributes.clientID
       - select:
@@ -66,11 +61,6 @@ replacements:
       - select:
           kind: Job
           name: mip3d-preprocess
-        fieldPaths:
-          - spec.template.spec.nodeSelector.[mip3d.io/compute-class]
-      - select:
-          kind: Deployment
-          name: mlflow
         fieldPaths:
           - spec.template.spec.nodeSelector.[mip3d.io/compute-class]
   - source:
@@ -121,41 +111,16 @@ replacements:
   - source:
       kind: ConfigMap
       name: mip3d-deployment-values
-      fieldPath: data.MLFLOW_IMAGE
-    targets:
-      - select:
-          kind: Deployment
-          name: mlflow
-        fieldPaths:
-          - spec.template.spec.containers.[name=mlflow].image
-  - source:
-      kind: ConfigMap
-      name: mip3d-deployment-values
-      fieldPath: data.MLFLOW_ARTIFACT_DESTINATION
-    targets:
-      - select:
-          kind: ConfigMap
-          name: mlflow-settings
-        fieldPaths:
-          - data.MLFLOW_ARTIFACT_DESTINATION
-  - source:
-      kind: ConfigMap
-      name: mip3d-deployment-values
-      fieldPath: data.AZURE_STORAGE_ACCOUNT_URL
-    targets:
-      - select:
-          kind: ConfigMap
-          name: mlflow-settings
-        fieldPaths:
-          - data.AZURE_STORAGE_ACCOUNT_URL
-  - source:
-      kind: ConfigMap
-      name: mip3d-deployment-values
       fieldPath: data.BLOB_STORAGE_ACCOUNT
     targets:
       - select:
           kind: PersistentVolume
           name: mip3d-blob-raw
+        fieldPaths:
+          - spec.csi.volumeAttributes.storageAccount
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-raw-import
         fieldPaths:
           - spec.csi.volumeAttributes.storageAccount
       - select:
@@ -185,6 +150,11 @@ replacements:
           - spec.csi.volumeAttributes.resourceGroup
       - select:
           kind: PersistentVolume
+          name: mip3d-blob-raw-import
+        fieldPaths:
+          - spec.csi.volumeAttributes.resourceGroup
+      - select:
+          kind: PersistentVolume
           name: mip3d-blob-prepared
         fieldPaths:
           - spec.csi.volumeAttributes.resourceGroup
@@ -210,6 +180,11 @@ replacements:
           - spec.csi.volumeAttributes.subscriptionID
       - select:
           kind: PersistentVolume
+          name: mip3d-blob-raw-import
+        fieldPaths:
+          - spec.csi.volumeAttributes.subscriptionID
+      - select:
+          kind: PersistentVolume
           name: mip3d-blob-prepared
         fieldPaths:
           - spec.csi.volumeAttributes.subscriptionID
@@ -231,6 +206,16 @@ replacements:
       - select:
           kind: PersistentVolume
           name: mip3d-blob-raw
+        fieldPaths:
+          - spec.csi.volumeHandle
+  - source:
+      kind: ConfigMap
+      name: mip3d-deployment-values
+      fieldPath: data.RAW_IMPORT_BLOB_VOLUME_HANDLE
+    targets:
+      - select:
+          kind: PersistentVolume
+          name: mip3d-blob-raw-import
         fieldPaths:
           - spec.csi.volumeHandle
   - source:
@@ -263,13 +248,3 @@ replacements:
           name: mip3d-blob-runs
         fieldPaths:
           - spec.csi.volumeHandle
-  - source:
-      kind: ConfigMap
-      name: mip3d-deployment-values
-      fieldPath: data.PRIVATE_ENDPOINT_CIDR
-    targets:
-      - select:
-          kind: NetworkPolicy
-          name: allow-mlflow-private-backend
-        fieldPaths:
-          - spec.egress.0.to.0.ipBlock.cidr

@@ -1,94 +1,123 @@
-# AKS infrastructure
+# AKS Automatic infrastructure
 
-This directory deploys a private, workload-identity-enabled AKS Standard cluster in **South Africa North**. The subscription-scope `main.bicep` can create the resource group or target an existing resource group. It delegates regional resources to `modules/platform.bicep`.
+The Bash scripts in this directory create the lightweight demo infrastructure
+with Azure CLI. Copy `.env.sample` to `.env`. Replace the Azure target and
+resource-name placeholders before preflight. Keep the workload identity client
+ID placeholder until provisioning prints the generated value. Do not commit
+the populated file.
 
 ## Resources
 
-- AKS Standard with Azure RBAC and a private API server.
-- System CPU pool (`Standard_D4ds_v5`, 1-3 nodes).
-- CPU preparation pool (`Standard_D8ds_v5`, 0-2 nodes).
-- Dedicated GPU pool (`Standard_ND96isr_H100_v5`, fixed at 0-1 or 1-1 during the initial test).
-- Managed NVIDIA GPU driver, device plug-in, and metrics components.
-- Azure CNI networking, private endpoints for ACR and Blob Storage, and private DNS zones.
-- Premium ACR with admin access and public network access disabled.
-- StorageV2 with shared-key access and public network access disabled.
-- Log Analytics integration for AKS.
-- Separate user-assigned identities for AKS control-plane operations and workload identity.
-- OIDC issuer, AKS workload identity, and federated credentials for preprocessing, training, and MLflow service accounts.
-- Network Contributor, AcrPull, and Storage Blob Data Contributor role assignments.
+The provisioning script creates or reconciles:
 
-The initial parameter file sets `gpuNodeCount=0`, `gpuMinNodeCount=0`,
-`gpuMaxNodeCount=4`, and `deployGpuNodePool=false`. The flag stays false while
-the target SKU is unavailable to the subscription. After SKU enablement, set
-`deployGpuNodePool=true` and run the incremental deployment. The pool can stay
-at zero when idle. The one-node test admits eight GPU workers, so the
-autoscaler starts one node if one node's family quota is available.
+- One resource group and custom VNet.
+- API server, user-node, managed-system-node, and private-endpoint subnets.
+- AKS Automatic with a public API endpoint restricted to
+  `AKS_API_ALLOWED_IPS`.
+- AKS-managed system nodes and Node Auto-Provisioning.
+- CPU and exact-SKU H100 NAP pools.
+- Basic ACR with admin access disabled.
+- Private StorageV2/LRS with shared-key and anonymous access disabled.
+- Blob private endpoint and private DNS.
+- One AKS cluster identity and one workload identity.
+- One Kubernetes service account federation for the demo namespace.
+- Storage Blob Data Contributor and Network Contributor assignments.
+- Pinned Kueue v0.19.16 and Kubeflow Training Operator v1.8.1.
 
-The GPU pool has an `h100`-only `NoSchedule` taint. Workloads must request
-`nvidia.com/gpu` and include this toleration:
+The GPU `NodePool` uses `Standard_ND96isr_H100_v5`, starts at zero, and has a
+hard limit equal to four VMs. The VM provides eight GPUs, so the total pool
+capacity is 32 GPUs. Job submission controls the requested GPU count. It does
+not modify infrastructure.
 
-```yaml
-tolerations:
-  - key: workload.azure.com/accelerator
-    operator: Equal
-    value: h100
-    effect: NoSchedule
-nodeSelector:
-  workload.azure.com/pool: gpu-h100
-```
+Do not create a Log Analytics workspace. AKS Automatic supplies the monitoring
+baseline. MLflow is not part of the default sandbox.
 
-## Review parameters
+## Organization policies
 
-Edit `parameters/dev.bicepparam`. Names for globally unique ACR and Storage resources derive from the resource group ID, so the file contains no subscription IDs, object IDs, credentials, or `.env` references.
+The target subscription uses policy to modify Storage settings:
 
-Set `createResourceGroup = false` to target a resource group that already exists.
+- Disable anonymous Blob access.
+- Disable shared-key access.
+- Disable Storage public network access.
 
-Confirm that the subscription has quota for `Standard_ND96isr_H100_v5` in South Africa North before deployment.
+The deployment keeps these values compliant. Storage Blob access remains
+available only through the private endpoint and Microsoft Entra workload
+identity. The script does not add policy exclusions.
 
-## Storage-only foundation
+The AKS node OS auto-upgrade policy is satisfied by AKS Automatic. The
+subscription also denies AKS definitions with more than 10 ARM agent pools;
+this design has no user ARM agent pools.
 
-The current authorized provisioning path creates the resource group and
-Storage account without AKS:
+## Preflight
+
+Run the read-only checks before provisioning:
 
 ```bash
-az bicep build --file infra/storage-only.bicep
-az bicep build-params --file infra/parameters/storage-only.bicepparam
-az deployment sub what-if \
-  --location southafricanorth \
-  --template-file infra/storage-only.bicep \
-  --parameters infra/parameters/storage-only.bicepparam
+make aks-infra-preflight
 ```
 
-The resulting Storage account has public access and shared keys disabled.
-Upload through a private endpoint or approved network path by using Entra ID.
+Preflight verifies the subscription tenant, AKS region, H100 SKU restriction,
+placeholders, names, authorized API ranges, and the four-node GPU ceiling.
 
-## Validate
+At the time this migration was implemented, the subscription reported
+`NotAvailableForSubscription` for `Standard_ND96isr_H100_v5` in South Africa
+North. The H100 family quota limit was 384 vCPUs, with 96 vCPUs currently
+available. Provisioning intentionally stops until the SKU restriction is
+removed. Release three additional nodes of family quota before targeting four
+nodes from one job.
+
+## Provision
 
 ```bash
-az bicep build --file infra/main.bicep
-az bicep build-params --file infra/parameters/dev.bicepparam
+make aks-infra-deploy
 ```
 
-## What-if
+The script is idempotent for normal reruns. It also installs the two pinned
+operators and enables Kueue's `kubeflow.org/pytorchjob` integration. If an
+existing cluster has the same
+name but is not the `Automatic` SKU, it stops. AKS does not support an in-place
+Standard-to-Automatic migration. Use a new cluster name or remove the old
+resource group.
 
-Sign in to Azure CLI, select the intended subscription, and run:
+After provisioning, set `AKS_WORKLOAD_IDENTITY_CLIENT_ID` to the value printed
+by the script before rendering the Kubernetes overlay.
+
+## Configure node capacity per job
+
+Set `AKS_PYTORCH_WORKER_REPLICAS` before rendering a `PyTorchJob`:
+
+| Worker replicas | GPUs | Target H100 nodes |
+| ---: | ---: | ---: |
+| 8 | 8 | 1 |
+| 16 | 16 | 2 |
+| 24 | 24 | 3 |
+| 32 | 32 | 4 |
+
+Each worker requests one GPU. Infrastructure remains unchanged between these
+job sizes. Kueue rejects jobs above 32 GPUs.
+
+## Destroy
+
+First run the safety message:
 
 ```bash
-infra/deploy.sh --mode what-if
+make aks-infra-destroy
 ```
 
-To select a subscription explicitly:
+Then confirm the resource group deletion:
 
 ```bash
-infra/deploy.sh --mode what-if --subscription <subscription-id-or-name>
+make aks-infra-destroy-confirm
 ```
 
-## Deploy
+Deleting the resource group removes all resources created by the script.
 
-Deployment is intentionally a separate explicit action:
+## Grant read-only AKS access
+
+Grant namespace-scoped pod and log read access when another operator needs
+cluster visibility:
 
 ```bash
-infra/deploy.sh --mode deploy
+make aks-rbac-reader-grant
+make aks-rbac-reader-check
 ```
-
-The deployment requires permissions to create resources and role assignments at the target scope. The AKS private API server requires private DNS and network connectivity from the deployment operator or management host.

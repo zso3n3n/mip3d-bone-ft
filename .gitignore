@@ -1,7 +1,5 @@
 .env
 
-data/
-
 model/
 
 .vscode/
@@ -200,7 +198,3 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
-
-# Bicep compiler output; compile from infra/*.bicep and infra/parameters/*.bicepparam
-infra/*.json
-infra/parameters/*.json

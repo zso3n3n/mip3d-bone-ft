@@ -81,27 +81,29 @@ aks_load_env() {
     source "${env_file}"
     set +a
   fi
+
+  : "${AKS_NAMESPACE:=mip3d-bone-ft}"
+  : "${AKS_WORKLOAD_IDENTITY_SERVICE_ACCOUNT:=mip3d-workload}"
 }
 
 aks_select_subscription() {
   aks_require_command az
-  aks_require_value AKS_SUBSCRIPTION_ID "${AKS_SUBSCRIPTION_ID:-}"
-  az account set --subscription "${AKS_SUBSCRIPTION_ID}"
+  aks_require_value SUBSCRIPTION_ID "${SUBSCRIPTION_ID:-}"
+  az account set --subscription "${SUBSCRIPTION_ID}"
 }
 
 aks_configure_kubectl() {
-  aks_require_value AKS_SUBSCRIPTION_ID "${AKS_SUBSCRIPTION_ID:-}"
-  aks_require_value AKS_RESOURCE_GROUP "${AKS_RESOURCE_GROUP:-}"
+  aks_require_value SUBSCRIPTION_ID "${SUBSCRIPTION_ID:-}"
+  aks_require_value RESOURCE_GROUP "${RESOURCE_GROUP:-}"
   aks_require_value AKS_CLUSTER_NAME "${AKS_CLUSTER_NAME:-}"
   aks_require_value AKS_REGION "${AKS_REGION:-}"
-  aks_require_value AKS_NAMESPACE "${AKS_NAMESPACE:-}"
   aks_require_command az
   aks_require_command kubectl
 
-  az account set --subscription "${AKS_SUBSCRIPTION_ID}"
+  az account set --subscription "${SUBSCRIPTION_ID}"
   az aks get-credentials \
-    --subscription "${AKS_SUBSCRIPTION_ID}" \
-    --resource-group "${AKS_RESOURCE_GROUP}" \
+    --subscription "${SUBSCRIPTION_ID}" \
+    --resource-group "${RESOURCE_GROUP}" \
     --name "${AKS_CLUSTER_NAME}" \
     --overwrite-existing
   kubectl config set-context \
@@ -122,7 +124,7 @@ aks_assert_no_placeholders() {
   local path="$1"
 
   if grep -nE \
-    '<[A-Za-z][^>]*>|\{\{[^}]+\}\}|REPLACE(_[A-Z0-9_]+)?|example\.invalid|\$\{AKS_[A-Z0-9_]+\}' \
+    '<[A-Za-z][^>]*>|\{\{[^}]+\}\}|REPLACE(_[A-Z0-9_]+)?|example\.invalid|\$\{(AKS_[A-Z0-9_]+|TENANT_ID|SUBSCRIPTION_ID|RESOURCE_GROUP)\}' \
     "${path}" >&2; then
     aks_die "Rendered manifest still contains unresolved placeholders: ${path}"
   fi

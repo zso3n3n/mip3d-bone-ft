@@ -43,6 +43,47 @@ spec:
 apiVersion: v1
 kind: PersistentVolume
 metadata:
+  name: mip3d-blob-raw-import
+spec:
+  capacity:
+    storage: 16Ti
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  mountOptions:
+    - -o
+    - allow_other
+    - --file-cache-timeout-in-seconds=120
+  csi:
+    driver: blob.csi.azure.com
+    volumeHandle: RAW_IMPORT_BLOB_VOLUME_HANDLE_PLACEHOLDER
+    volumeAttributes:
+      containerName: raw
+      storageAccount: BLOB_STORAGE_ACCOUNT_PLACEHOLDER
+      resourceGroup: BLOB_RESOURCE_GROUP_PLACEHOLDER
+      subscriptionID: BLOB_SUBSCRIPTION_ID_PLACEHOLDER
+      protocol: fuse
+      mountWithWorkloadIdentityToken: "true"
+      clientID: WORKLOAD_IDENTITY_CLIENT_ID_PLACEHOLDER
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mip3d-blob-raw-import
+  namespace: mip3d-bone-ft
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  volumeName: mip3d-blob-raw-import
+  resources:
+    requests:
+      storage: 16Ti
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
   name: mip3d-blob-prepared
 spec:
   capacity:

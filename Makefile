@@ -1,35 +1,60 @@
 export PYTHONPATH=$(PWD):$PYTHONPATH
 
-download-data:
-	@echo "Downloading training data from Total Segmentator"
-	./scripts/download_data.sh
+.PHONY: aks-infra-preflight aks-infra-deploy \
+	aks-infra-destroy aks-infra-destroy-confirm aks-operators-install \
+	aks-k8s-validate aks-acr-build aks-storage-upload-model \
+	aks-data-import-submit aks-data-import-wait aks-data-import-logs \
+	aks-data-import-cancel aks-rbac-reader-grant aks-rbac-reader-check \
+	aks-rbac-reader-revoke aks-preprocess-submit aks-preprocess-wait \
+	aks-preprocess-logs aks-preprocess-cancel aks-pytorchjob-submit \
+	aks-pytorchjob-status aks-pytorchjob-logs aks-pytorchjob-cancel \
+	aks-render-data-import-manifest aks-render-preprocess-manifest \
+	aks-render-pytorchjob-manifest
 
-.PHONY: aks-bicep-whatif aks-bicep-deploy aks-acr-build aks-storage-upload \
-	aks-storage-upload-data aks-storage-upload-model \
-	aks-preprocess-submit aks-preprocess-wait aks-preprocess-logs aks-preprocess-cancel \
-	aks-pytorchjob-submit aks-pytorchjob-status aks-pytorchjob-logs aks-pytorchjob-cancel \
-	aks-render-preprocess-manifest aks-render-pytorchjob-manifest aks-artifact-download
+aks-infra-preflight:
+	@./infra/deploy.sh preflight
 
-aks-bicep-whatif:
-	@./scripts/aks-bicep.sh what-if
+aks-infra-deploy:
+	@./infra/deploy.sh provision
 
-aks-bicep-deploy:
-	@./scripts/aks-bicep.sh deploy
+aks-infra-destroy:
+	@./infra/destroy.sh
+
+aks-infra-destroy-confirm:
+	@./infra/destroy.sh --yes
+
+aks-operators-install:
+	@./scripts/aks-operators.sh install
+
+aks-k8s-validate:
+	@./k8s/validate.sh
 
 aks-acr-build:
 	@./scripts/aks-acr-build.sh
 
-aks-storage-upload:
-	@./scripts/aks-storage.sh upload
-
-aks-storage-upload-data:
-	@./scripts/aks-storage.sh upload-data
-
 aks-storage-upload-model:
 	@./scripts/aks-storage.sh upload-model
 
-aks-artifact-download:
-	@./scripts/aks-storage.sh download
+aks-data-import-submit:
+	@./scripts/aks-data-import.sh submit $(AKS_DATA_IMPORT_JOB_NAME)
+
+aks-data-import-wait:
+	@./scripts/aks-data-import.sh wait $(AKS_DATA_IMPORT_JOB_NAME)
+
+aks-data-import-logs:
+	@./scripts/aks-data-import.sh logs $(AKS_DATA_IMPORT_JOB_NAME)
+
+aks-data-import-cancel:
+	@./scripts/aks-data-import.sh cancel $(AKS_DATA_IMPORT_JOB_NAME)
+
+aks-rbac-reader-grant:
+	@./scripts/aks-rbac.sh grant-reader $(AKS_RBAC_ASSIGNEE)
+
+aks-rbac-reader-check:
+	@./scripts/aks-rbac.sh check $(AKS_RBAC_ASSIGNEE)
+
+aks-rbac-reader-revoke:
+	@./scripts/aks-rbac.sh revoke-reader $(AKS_RBAC_ASSIGNEE)
 
 aks-preprocess-submit:
 	@./scripts/aks-preprocess.sh submit $(AKS_JOB_NAME)
@@ -54,6 +79,9 @@ aks-pytorchjob-logs:
 
 aks-pytorchjob-cancel:
 	@./scripts/aks-pytorchjob.sh cancel $(AKS_PYTORCH_JOB_NAME)
+
+aks-render-data-import-manifest:
+	@./scripts/aks-render-manifest.sh data-import
 
 aks-render-preprocess-manifest:
 	@./scripts/aks-render-manifest.sh preprocess

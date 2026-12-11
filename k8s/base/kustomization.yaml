@@ -12,4 +12,3 @@ resources:
   - network-policy.yaml
   - preprocess-job.yaml
   - training-pytorchjob.yaml
-  - mlflow.yaml

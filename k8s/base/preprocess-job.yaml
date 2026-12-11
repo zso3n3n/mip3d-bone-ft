@@ -19,7 +19,7 @@ spec:
         app.kubernetes.io/component: preprocessing
         azure.workload.identity/use: "true"
     spec:
-      serviceAccountName: mip3d-preprocess
+      serviceAccountName: mip3d-workload
       priorityClassName: mip3d-preprocess
       restartPolicy: Never
       automountServiceAccountToken: false
